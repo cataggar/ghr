@@ -599,6 +599,7 @@ pub const oid = struct {
     pub const message_digest = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04 };
     pub const content_type = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03 };
     pub const signing_time = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x05 };
+    pub const countersignature = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x06 };
     pub const timestamp_token = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0E };
     /// Microsoft's variant of the RFC 3161 timestamp counter-signature
     /// attribute (`szOID_RFC3161_counterSign`). DigiCert and other
@@ -1305,6 +1306,8 @@ pub const TstError = error{
     TimestampContentDigestMismatch,
     TstInfoMessageImprintMismatch,
     InvalidGeneralizedTime,
+    InvalidSigningTime,
+    MissingSigningTimeAttr,
 } || Pkcs7Error;
 
 /// Parsed TSTInfo carrying just enough info to bind the timestamp
@@ -1370,8 +1373,8 @@ pub fn parseTstInfo(bytes: []const u8) TstError!TstInfo {
     };
 }
 
-/// Verify the embedded RFC 3161 timestamp countersignature on a
-/// SignerInfo. Returns the TSA's `gen_time` (UTC seconds) on success.
+/// Verify an RFC 3161 or legacy PKCS#9 timestamp countersignature.
+/// Returns authenticated genTime/signingTime (UTC seconds).
 ///
 ///   1. Locate the `id-aa-signatureTimeStampToken` attribute in
 ///      `signer.unsigned_attrs_raw`.
@@ -1382,15 +1385,29 @@ pub fn parseTstInfo(bytes: []const u8) TstError!TstInfo {
 ///      make every timestamped signature unverifiable once the TSA's own
 ///      certificate expires — precisely the failure timestamping exists
 ///      to prevent, and typically within about a year.
+///   4. In the absence of an RFC 3161 token, verify a legacy PKCS#9
+///      SignerInfo using the enclosing SignedData certificate set and
+///      its authenticated signingTime. Invalid RFC 3161 tokens never
+///      fall back to the legacy path.
 pub fn verifyTimestamp(
     allocator: std.mem.Allocator,
     signer: SignerInfo,
+    certificates_raw: []const u8,
     tsa_trust: Certificate.Bundle,
     now: i64,
 ) (TstError || VerifyError)!i64 {
     const token_bytes = (try findUnsignedAttr(signer, &oid.timestamp_token)) orelse
-        (try findUnsignedAttr(signer, &oid.ms_timestamp_token)) orelse
-        return error.MissingSignedAttrs; // re-purposed: caller treats as fail-closed
+        (try findUnsignedAttr(signer, &oid.ms_timestamp_token)) orelse {
+        const counter = (try findUnsignedAttr(signer, &oid.countersignature)) orelse
+            return error.MissingTimestampToken;
+        return rfc3161.verifyLegacyCountersignature(
+            allocator,
+            counter,
+            certificates_raw,
+            signer.signature,
+            tsa_trust,
+        );
+    };
     return rfc3161.verifyDetached(
         allocator,
         token_bytes,
@@ -1541,7 +1558,7 @@ pub const Outcome = struct {
     subject_cn: []const u8,
     /// Organization name (O=) of the signer cert, or empty.
     organization: []const u8,
-    /// RFC 3161 timestamp's `genTime` — Unix seconds.
+    /// Authenticated timestamp (RFC 3161 genTime or PKCS#9 signingTime).
     gen_time: i64,
 };
 
@@ -1599,8 +1616,8 @@ pub fn verifyPe(
     // (3) SignerInfo signature verifies over signedAttrs (SET OF form).
     try verifySignerSignature(allocator, signed);
 
-    // (4) RFC 3161 timestamp verifies and gives us a trustworthy clock.
-    const gen_time = try verifyTimestamp(allocator, signed.signer, tsa_trust, now);
+    // (4) The timestamp verifies and gives us a trustworthy clock.
+    const gen_time = try verifyTimestamp(allocator, signed.signer, signed.certificates_raw, tsa_trust, now);
 
     // (5) Signer chain walks to a trusted root, using genTime.
     const leaf_der = (try findSignerCertDer(signed)) orelse
@@ -2395,6 +2412,135 @@ test "malformed certificate chains are rejected without panicking" {
 /// from a real signed PE. Nothing here is verified against the wall clock, so
 /// the fixture stays valid after its certificates expire.
 const test_pkcs7_der = @embedFile("authenticode/testdata/git-lfs-windows-v3.7.1.pkcs7.der");
+const test_legacy_pkcs7_der = @embedFile("authenticode/testdata/google-protobuf.pkcs7.der");
+
+test "legacy PKCS9 countersignature verifies the Google Protobuf release signature" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    const signed = try parseSignedData(test_legacy_pkcs7_der);
+    try verifySignerSignature(allocator, signed);
+    const signing_time = try verifyTimestamp(allocator, signed.signer, signed.certificates_raw, trust, 1830297600);
+    try std.testing.expectEqual(@as(i64, 1789633639), signing_time);
+    const leaf = try verifyChain(
+        allocator,
+        (try findSignerCertDer(signed)).?,
+        signed.certificates_raw,
+        trust,
+        signing_time,
+    );
+    try std.testing.expectEqualStrings("Google LLC", try extractSubjectCn(leaf));
+}
+
+test "legacy PKCS9 countersignature rejects tampering and missing timestamp material" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    const original = try parseSignedData(test_legacy_pkcs7_der);
+    const counter = (try findUnsignedAttr(original.signer, &oid.countersignature)).?;
+    const tsa = try parseSignerInfo(counter, try der.parseElement(counter, 0));
+    const now: i64 = 1830297600;
+
+    var outer_signature: [512]u8 = undefined;
+    @memcpy(&outer_signature, original.signer.signature);
+    outer_signature[0] ^= 1;
+    var signer = original.signer;
+    signer.signature = &outer_signature;
+    try std.testing.expectError(error.TstInfoMessageImprintMismatch, verifyTimestamp(
+        allocator,
+        signer,
+        original.certificates_raw,
+        trust,
+        now,
+    ));
+
+    // Change each authenticated component independently, preserving its DER shape.
+    const signing_time = "260917082719Z";
+    const time_offset = std.mem.indexOf(u8, test_legacy_pkcs7_der, signing_time).?;
+    const signature_offset = @intFromPtr(tsa.signature.ptr) - @intFromPtr(test_legacy_pkcs7_der.ptr);
+    const digest_offset = @intFromPtr(tsa.message_digest.ptr) - @intFromPtr(test_legacy_pkcs7_der.ptr);
+    for ([_]usize{ signature_offset, digest_offset, time_offset }) |offset| {
+        var tampered = test_legacy_pkcs7_der.*;
+        tampered[offset] ^= 1;
+        const signed = try parseSignedData(&tampered);
+        const expected = if (offset == digest_offset) error.TstInfoMessageImprintMismatch else error.InvalidSignature;
+        try std.testing.expectError(expected, verifyTimestamp(
+            allocator,
+            signed.signer,
+            signed.certificates_raw,
+            trust,
+            now,
+        ));
+    }
+
+    const empty_trust: Certificate.Bundle = .empty;
+    try std.testing.expectError(error.InvalidSignature, verifyTimestamp(
+        allocator,
+        original.signer,
+        original.certificates_raw,
+        empty_trust,
+        now,
+    ));
+    try std.testing.expectError(error.SignerCertNotFound, verifyTimestamp(
+        allocator,
+        original.signer,
+        &.{},
+        trust,
+        now,
+    ));
+    signer = original.signer;
+    signer.unsigned_attrs_raw = &.{};
+    try std.testing.expectError(error.MissingTimestampToken, verifyTimestamp(
+        allocator,
+        signer,
+        original.certificates_raw,
+        trust,
+        now,
+    ));
+}
+
+test "legacy PKCS9 countersignature rejects invalid contentType and signingTime" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    const original = try parseSignedData(test_legacy_pkcs7_der);
+    const counter = (try findUnsignedAttr(original.signer, &oid.countersignature)).?;
+    const counter_offset = @intFromPtr(counter.ptr) - @intFromPtr(test_legacy_pkcs7_der.ptr);
+    const data_oid = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01 };
+    const content_offset = counter_offset + std.mem.indexOf(u8, counter, &data_oid).? + data_oid.len - 1;
+    const time_oid_offset = counter_offset + std.mem.indexOf(u8, counter, &oid.signing_time).? + oid.signing_time.len - 1;
+    const time_offset = std.mem.indexOf(u8, test_legacy_pkcs7_der, "260917082719Z").?;
+    for ([_]usize{ content_offset, time_oid_offset, time_offset + 2 }) |offset| {
+        var tampered = test_legacy_pkcs7_der.*;
+        tampered[offset] = if (offset == time_offset + 2) '9' else 0x7f;
+        const signed = try parseSignedData(&tampered);
+        const expected = if (offset == content_offset)
+            error.InvalidSignerInfo
+        else if (offset == time_oid_offset)
+            error.MissingSigningTimeAttr
+        else
+            error.InvalidSigningTime;
+        try std.testing.expectError(expected, verifyTimestamp(
+            allocator,
+            signed.signer,
+            signed.certificates_raw,
+            trust,
+            1830297600,
+        ));
+    }
+
+    var cut: usize = 0;
+    while (cut < counter.len) : (cut += 1) {
+        const result = rfc3161.verifyLegacyCountersignature(
+            allocator,
+            counter[0..cut],
+            original.certificates_raw,
+            original.signer.signature,
+            trust,
+        );
+        if (result) |_| return error.TestUnexpectedTimestamp else |_| {}
+    }
+}
 
 test "parseSignedData walks a real Authenticode signature" {
     const signed_data = try parseSignedData(test_pkcs7_der);
@@ -2487,6 +2633,7 @@ test "RFC 3161 countersignature verifies at genTime after the TSA certificate ex
     const gen_time = try verifyTimestamp(
         allocator,
         signed_data.signer,
+        signed_data.certificates_raw,
         trust,
         now_past_tsa_expiry,
     );
