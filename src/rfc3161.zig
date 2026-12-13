@@ -1,4 +1,4 @@
-//! Detached RFC 3161 TimeStampToken verification.
+//! RFC 3161 TimeStampToken and legacy PKCS#9 countersignature verification.
 //!
 //! A timestamp token is CMS SignedData whose encapsulated content is a
 //! TSTInfo structure. `verifyDetached` verifies the CMS signer and TSA chain,
@@ -31,9 +31,11 @@ const SignatureAlgorithm = enum {
 };
 
 const oid = struct {
+    const data = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01 };
     const signed_data = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02 };
     const content_type = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03 };
     const message_digest = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04 };
+    const signing_time = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x05 };
     const tst_info = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x01, 0x04 };
 
     const sha256 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
@@ -58,6 +60,7 @@ const SignerInfo = struct {
     signature: []const u8,
     message_digest: []const u8,
     sid_raw: []const u8,
+    signing_time: ?i64 = null,
 };
 
 const TimestampToken = struct {
@@ -100,6 +103,8 @@ pub const VerifyError = error{
     TimestampContentDigestMismatch,
     TstInfoMessageImprintMismatch,
     InvalidGeneralizedTime,
+    InvalidSigningTime,
+    MissingSigningTimeAttr,
     OutOfMemory,
 } || der.ParseError || der.CertificateParseError || Certificate.Parsed.VerifyError;
 
@@ -125,6 +130,34 @@ pub fn verifyDetached(
         now,
         chain_clock,
     );
+}
+
+/// Verify a PKCS#9 countersignature over the outer SignerInfo.signature.
+/// Its certificates belong to the enclosing Authenticode SignedData.
+pub fn verifyLegacyCountersignature(
+    allocator: std.mem.Allocator,
+    signer_der: []const u8,
+    certificates_raw: []const u8,
+    signed_message: []const u8,
+    tsa_trust: Certificate.Bundle,
+) VerifyError!i64 {
+    const root = try der.parseElement(signer_der, 0);
+    if (@as(u8, @bitCast(root.identifier)) != 0x30 or root.slice.end != signer_der.len)
+        return error.InvalidSignerInfo;
+    const signer = try parseSignerInfo(signer_der, root, .legacy);
+    const signing_time = signer.signing_time orelse return error.MissingSigningTimeAttr;
+    const token: TimestampToken = .{
+        .tst_info_der = &.{},
+        .certificates_raw = certificates_raw,
+        .signer = signer,
+    };
+    try verifyDigest(signer.digest_alg, signed_message, signer.message_digest, error.TstInfoMessageImprintMismatch);
+    const tsa_leaf = (try findSignerCertDer(token, tsa_trust)) orelse
+        return error.SignerCertNotFound;
+    try verifySignerSignature(allocator, token, tsa_leaf);
+    try verifyTimestampingExtendedKeyUsage(tsa_leaf);
+    try verifyChain(allocator, tsa_leaf, certificates_raw, tsa_trust, signing_time);
+    return signing_time;
 }
 
 /// Verify an RFC 3161 token whose CMS signer must exactly match
@@ -289,15 +322,21 @@ fn parseTimestampToken(bytes: []const u8) VerifyError!TimestampToken {
     return .{
         .tst_info_der = tst_info_der,
         .certificates_raw = certificates_raw,
-        .signer = try parseSignerInfo(bytes, first_signer),
+        .signer = try parseSignerInfo(bytes[0..first_signer.slice.end], first_signer, .rfc3161),
     };
 }
 
-fn parseSignerInfo(bytes: []const u8, signer: der.Element) VerifyError!SignerInfo {
+fn parseSignerInfo(
+    bytes: []const u8,
+    signer: der.Element,
+    kind: enum { rfc3161, legacy },
+) VerifyError!SignerInfo {
     var i: u32 = signer.slice.start;
 
     const version = try der.parseElement(bytes, i);
     if (version.identifier.tag != .integer or version.slice.end - version.slice.start != 1)
+        return error.InvalidSignerInfo;
+    if (kind == .legacy and bytes[version.slice.start] != 1)
         return error.InvalidSignerInfo;
     i = version.slice.end;
 
@@ -319,35 +358,50 @@ fn parseSignerInfo(bytes: []const u8, signer: der.Element) VerifyError!SignerInf
     if (signed_attrs_raw.len > std.math.maxInt(u32)) return error.SignedAttrsTooLarge;
 
     var message_digest: []const u8 = &.{};
+    var found_message_digest = false;
     var found_content_type = false;
+    var signing_time: ?i64 = null;
     var attr_index: u32 = signed_attrs.slice.start;
     while (attr_index < signed_attrs.slice.end) {
-        const attr = try der.parseElement(bytes, attr_index);
-        if (attr.identifier.tag != .sequence) return error.InvalidSignerInfo;
+        const attr = try der.parseElement(bytes[0..signed_attrs.slice.end], attr_index);
+        if (@as(u8, @bitCast(attr.identifier)) != 0x30) return error.InvalidSignerInfo;
         attr_index = attr.slice.end;
 
-        const attr_oid = try der.parseElement(bytes, attr.slice.start);
+        const attr_bytes = bytes[0..attr.slice.end];
+        const attr_oid = try der.parseElement(attr_bytes, attr.slice.start);
         if (attr_oid.identifier.tag != .object_identifier) return error.InvalidSignerInfo;
-        const values = try der.parseElement(bytes, attr_oid.slice.end);
-        const first_value = try der.parseElement(bytes, values.slice.start);
+        const values = try der.parseElement(attr_bytes, attr_oid.slice.end);
+        if (@as(u8, @bitCast(values.identifier)) != 0x31 or values.slice.end != attr.slice.end)
+            return error.InvalidSignerInfo;
+        const first_value = try der.parseElement(attr_bytes, values.slice.start);
         const attr_oid_bytes = bytes[attr_oid.slice.start..attr_oid.slice.end];
 
         if (std.mem.eql(u8, attr_oid_bytes, &oid.message_digest)) {
-            if (first_value.identifier.tag != .octetstring) return error.InvalidSignerInfo;
+            if (found_message_digest or first_value.identifier.tag != .octetstring or
+                first_value.slice.end != values.slice.end)
+                return error.InvalidSignerInfo;
+            found_message_digest = true;
             message_digest = bytes[first_value.slice.start..first_value.slice.end];
         } else if (std.mem.eql(u8, attr_oid_bytes, &oid.content_type)) {
-            if (first_value.identifier.tag != .object_identifier or
+            // RFC 5652 omits contentType on countersignatures. Authenticode
+            // TSAs also emit pkcs7-data; accept that value, never arbitrary OIDs.
+            if (found_content_type or first_value.identifier.tag != .object_identifier or
+                first_value.slice.end != values.slice.end or
                 !std.mem.eql(
                     u8,
                     bytes[first_value.slice.start..first_value.slice.end],
-                    &oid.tst_info,
+                    if (kind == .legacy) &oid.data else &oid.tst_info,
                 ))
                 return error.InvalidSignerInfo;
             found_content_type = true;
+        } else if (kind == .legacy and std.mem.eql(u8, attr_oid_bytes, &oid.signing_time)) {
+            if (signing_time != null or first_value.slice.end != values.slice.end)
+                return error.InvalidSignerInfo;
+            signing_time = try parseSigningTime(bytes, first_value);
         }
     }
     if (message_digest.len == 0) return error.MissingMessageDigestAttr;
-    if (!found_content_type) return error.MissingContentTypeAttr;
+    if (kind == .rfc3161 and !found_content_type) return error.MissingContentTypeAttr;
     i = signed_attrs.slice.end;
 
     const signature_algorithm = try der.parseElement(bytes, i);
@@ -359,6 +413,12 @@ fn parseSignerInfo(bytes: []const u8, signer: der.Element) VerifyError!SignerInf
 
     const signature = try der.parseElement(bytes, i);
     if (signature.identifier.tag != .octetstring) return error.InvalidSignerInfo;
+    if (kind == .legacy and signature.slice.end != signer.slice.end) {
+        const unsigned_attrs = try der.parseElement(bytes, signature.slice.end);
+        if (@as(u8, @bitCast(unsigned_attrs.identifier)) != 0xA1 or
+            unsigned_attrs.slice.end != signer.slice.end)
+            return error.InvalidSignerInfo;
+    }
 
     return .{
         .digest_alg = digest_alg,
@@ -367,7 +427,30 @@ fn parseSignerInfo(bytes: []const u8, signer: der.Element) VerifyError!SignerInf
         .signature = bytes[signature.slice.start..signature.slice.end],
         .message_digest = message_digest,
         .sid_raw = sid_raw,
+        .signing_time = signing_time,
     };
+}
+
+fn parseSigningTime(bytes: []const u8, value: der.Element) VerifyError!i64 {
+    const text = bytes[value.slice.start..value.slice.end];
+    if (text.len != 13 and text.len != 15) return error.InvalidSigningTime;
+    for (text[0 .. text.len - 1]) |digit|
+        if (!std.ascii.isDigit(digit)) return error.InvalidSigningTime;
+    switch (@as(u8, @bitCast(value.identifier))) {
+        0x17 => {
+            if (text.len != 13) return error.InvalidSigningTime;
+            var generalized: [15]u8 = undefined;
+            const century: []const u8 = if (text[0] >= '5') "19" else "20";
+            @memcpy(generalized[0..2], century);
+            @memcpy(generalized[2..], text);
+            return parseGeneralizedTime(&generalized) catch return error.InvalidSigningTime;
+        },
+        0x18 => {
+            if (text.len != 15) return error.InvalidSigningTime;
+            return parseGeneralizedTime(text) catch return error.InvalidSigningTime;
+        },
+        else => return error.InvalidSigningTime,
+    }
 }
 
 fn parseTstInfo(bytes: []const u8) VerifyError!TstInfo {
@@ -834,6 +917,37 @@ fn daysFromCivil(year_input: u16, month: u8, day: u8) i64 {
         @divFloor(year_of_era, 100) +
         day_of_year;
     return era * 146097 + day_of_era - 719468;
+}
+
+test "legacy signingTime parses UTC century pivot and GeneralizedTime strictly" {
+    const cases = [_]struct { encoded: []const u8, generalized: []const u8 }{
+        .{ .encoded = "\x17\x0d260917082719Z", .generalized = "20260917082719Z" },
+        .{ .encoded = "\x17\x0d491231235959Z", .generalized = "20491231235959Z" },
+        .{ .encoded = "\x17\x0d500101000000Z", .generalized = "19500101000000Z" },
+        .{ .encoded = "\x18\x0f20500101000000Z", .generalized = "20500101000000Z" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            try parseGeneralizedTime(case.generalized),
+            try parseSigningTime(case.encoded, try der.parseElement(case.encoded, 0)),
+        );
+    }
+    const invalid = [_][]const u8{
+        "\x17\x0d260932082719Z",
+        "\x17\x0d260917242719Z",
+        "\x17\x0d260917082719+",
+        "\x17\x0d2a0917082719Z",
+        "\x17\x0d26+917082719Z",
+        "\x17\x0b2609170827Z",
+        "\x18\x1120260917082719.1Z",
+        "\x04\x0d260917082719Z",
+    };
+    for (invalid) |encoded| {
+        try std.testing.expectError(
+            error.InvalidSigningTime,
+            parseSigningTime(encoded, try der.parseElement(encoded, 0)),
+        );
+    }
 }
 
 test "parse TSTInfo exposes imprint and genTime" {

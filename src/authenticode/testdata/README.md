@@ -1,5 +1,26 @@
 # Authenticode test fixtures
 
+## `google-protobuf.pkcs7.der`
+
+The `WIN_CERTIFICATE.bCertificate` payload extracted from
+`monitor-windows/Google.Protobuf.dll` in
+<https://github.com/boumenot/tuna/releases/download/v1.0.0/tuna-1.0.0-windows-x64.zip>.
+The original v1.0.0-rc.1 release reported in cataggar/ghr#270 is no longer
+available; v1.0.0 carries the same signature described in the issue.
+
+The DLL is signed by Google LLC. Its legacy PKCS#9 countersignature
+(`1.2.840.113549.1.9.6`) has `contentType = pkcs7-data`, SHA-256
+`messageDigest`, and authenticated UTC `signingTime = 2026-09-17T08:27:19Z`.
+The timestamp signer is DigiCert SHA256 RSA4096 Timestamp Responder 2026 1;
+both chains anchor to the existing DigiCert Trusted Root G4.
+No executable code is included. Extract the payload using the Python
+certificate-table recipe below after extracting the DLL from the ZIP.
+
+SHA-256:
+
+- DLL: `0f93ce18692e0b789c41299d0d2af2b477644fc4b13482bd0680b29289603996`
+- PKCS#7: `a5c7266ebe6b5b5046bd276dbe4376649e6e0c6a5f2afa66381f6df82b067240`
+
 ## `git-lfs-windows-v3.7.1.pkcs7.der`
 
 The `WIN_CERTIFICATE.bCertificate` payload (a PKCS#7 `ContentInfo`
