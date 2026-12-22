@@ -15,6 +15,17 @@ pub const ChainClock = enum {
     gen_time,
 };
 
+/// Whether a TSA certificate must mark its extended key usage critical.
+///
+/// RFC 3161, section 2.3 requires it, but Microsoft's Authenticode timestamp
+/// service used certificates without the flag for years, and Windows accepts
+/// them. The flag only tells software that does not understand an extension to
+/// reject the certificate, and `verifyTsaCertificate` always enforces this one.
+pub const CriticalKeyUsage = enum {
+    required,
+    optional,
+};
+
 const HashAlgorithm = enum {
     sha256,
     sha384,
@@ -49,7 +60,6 @@ const oid = struct {
     const ecdsa_with_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
     const ecdsa_with_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
 
-    const extended_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
     const timestamping = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
 };
 
@@ -99,6 +109,8 @@ pub const VerifyError = error{
     SignerCertNotFound,
     SignerCertMismatch,
     InvalidTsaExtendedKeyUsage,
+    InvalidTsaKeyUsage,
+    TsaCertificateIsAuthority,
     UnsupportedSignerKeyType,
     TimestampContentDigestMismatch,
     TstInfoMessageImprintMismatch,
@@ -120,6 +132,7 @@ pub fn verifyDetached(
     tsa_trust: Certificate.Bundle,
     now: i64,
     chain_clock: ChainClock,
+    critical_key_usage: CriticalKeyUsage,
 ) VerifyError!i64 {
     return verifyDetachedInternal(
         allocator,
@@ -129,6 +142,7 @@ pub fn verifyDetached(
         null,
         now,
         chain_clock,
+        critical_key_usage,
     );
 }
 
@@ -155,13 +169,14 @@ pub fn verifyLegacyCountersignature(
     const tsa_leaf = (try findSignerCertDer(token, tsa_trust)) orelse
         return error.SignerCertNotFound;
     try verifySignerSignature(allocator, token, tsa_leaf);
-    try verifyTimestampingExtendedKeyUsage(tsa_leaf);
+    try verifyTsaCertificate(tsa_leaf, .optional);
     try verifyChain(allocator, tsa_leaf, certificates_raw, tsa_trust, signing_time);
     return signing_time;
 }
 
 /// Verify an RFC 3161 token whose CMS signer must exactly match
-/// `pinned_signer_der`.
+/// `pinned_signer_der`. The signer must also meet RFC 3161's requirement for a
+/// critical extended key usage.
 pub fn verifyDetachedWithPinnedSigner(
     allocator: std.mem.Allocator,
     token_der: []const u8,
@@ -179,6 +194,7 @@ pub fn verifyDetachedWithPinnedSigner(
         pinned_signer_der,
         now,
         chain_clock,
+        .required,
     );
 }
 
@@ -190,6 +206,7 @@ fn verifyDetachedInternal(
     pinned_signer_der: ?[]const u8,
     now: i64,
     chain_clock: ChainClock,
+    critical_key_usage: CriticalKeyUsage,
 ) VerifyError!i64 {
     const content_info = try unwrapTimestampToken(token_der);
     const token = try parseTimestampToken(content_info);
@@ -215,7 +232,7 @@ fn verifyDetachedInternal(
         error.TstInfoMessageImprintMismatch,
     );
 
-    try verifyTimestampingExtendedKeyUsage(tsa_leaf);
+    try verifyTsaCertificate(tsa_leaf, critical_key_usage);
     const verify_at = selectChainTime(chain_clock, now, tst.gen_time);
     try verifyChain(allocator, tsa_leaf, token.certificates_raw, tsa_trust, verify_at);
 
@@ -658,76 +675,26 @@ fn certificateMatchesSid(
     );
 }
 
-fn verifyTimestampingExtendedKeyUsage(cert_der: []const u8) VerifyError!void {
-    const certificate = try der.parseElement(cert_der, 0);
-    if (certificate.identifier.tag != .sequence)
+/// Require an end-entity certificate whose key is reserved for timestamping.
+///
+/// The end-entity rule matters because timestamping CAs also carry a
+/// timestamping-only extended key usage, usually without marking it critical.
+fn verifyTsaCertificate(
+    cert_der: []const u8,
+    critical_key_usage: CriticalKeyUsage,
+) VerifyError!void {
+    const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
+    const key_usage = (der.findExtension(cert, &der.extension_oid.extended_key_usage) catch
+        return error.InvalidTsaExtendedKeyUsage) orelse
         return error.InvalidTsaExtendedKeyUsage;
-    const tbs = try der.parseElement(cert_der, certificate.slice.start);
-    if (tbs.identifier.tag != .sequence)
+    // DER has a single encoding for a SEQUENCE OF exactly one purpose.
+    if (!std.mem.eql(u8, key_usage.value, "\x30\x0A\x06\x08" ++ oid.timestamping))
         return error.InvalidTsaExtendedKeyUsage;
-
-    var i: u32 = tbs.slice.start;
-    while (i < tbs.slice.end) {
-        const field = try der.parseElement(cert_der, i);
-        i = field.slice.end;
-        if (!isContextSpecificTag(field.identifier, 3)) continue;
-
-        const extensions = try der.parseElement(cert_der, field.slice.start);
-        if (extensions.identifier.tag != .sequence)
-            return error.InvalidTsaExtendedKeyUsage;
-        var extension_index: u32 = extensions.slice.start;
-        while (extension_index < extensions.slice.end) {
-            const extension = try der.parseElement(cert_der, extension_index);
-            extension_index = extension.slice.end;
-            if (extension.identifier.tag != .sequence)
-                return error.InvalidTsaExtendedKeyUsage;
-
-            const extension_oid = try der.parseElement(cert_der, extension.slice.start);
-            if (extension_oid.identifier.tag != .object_identifier)
-                return error.InvalidTsaExtendedKeyUsage;
-            if (!std.mem.eql(
-                u8,
-                cert_der[extension_oid.slice.start..extension_oid.slice.end],
-                &oid.extended_key_usage,
-            )) continue;
-
-            var value = try der.parseElement(cert_der, extension_oid.slice.end);
-            var critical = false;
-            if (value.identifier.tag == .boolean) {
-                critical = value.slice.end - value.slice.start == 1 and
-                    cert_der[value.slice.start] != 0;
-                value = try der.parseElement(cert_der, value.slice.end);
-            }
-            if (!critical or value.identifier.tag != .octetstring)
-                return error.InvalidTsaExtendedKeyUsage;
-
-            const encoded_eku = cert_der[value.slice.start..value.slice.end];
-            const eku = try der.parseElement(encoded_eku, 0);
-            if (eku.identifier.tag != .sequence or eku.slice.end != encoded_eku.len)
-                return error.InvalidTsaExtendedKeyUsage;
-
-            var purpose_index: u32 = eku.slice.start;
-            var purpose_count: usize = 0;
-            var timestamping_count: usize = 0;
-            while (purpose_index < eku.slice.end) {
-                const purpose = try der.parseElement(encoded_eku, purpose_index);
-                purpose_index = purpose.slice.end;
-                if (purpose.identifier.tag != .object_identifier)
-                    return error.InvalidTsaExtendedKeyUsage;
-                purpose_count += 1;
-                if (std.mem.eql(
-                    u8,
-                    encoded_eku[purpose.slice.start..purpose.slice.end],
-                    &oid.timestamping,
-                )) timestamping_count += 1;
-            }
-            if (purpose_count != 1 or timestamping_count != 1)
-                return error.InvalidTsaExtendedKeyUsage;
-            return;
-        }
+    if (!key_usage.critical and critical_key_usage == .required)
         return error.InvalidTsaExtendedKeyUsage;
-    }
-    return error.InvalidTsaExtendedKeyUsage;
+    if (!try der.allowsKeyUsage(cert, der.key_usage.digital_signature | der.key_usage.non_repudiation))
+        return error.InvalidTsaKeyUsage;
+    if (try der.isCertificateAuthority(cert)) return error.TsaCertificateIsAuthority;
 }
 
 const CertificateSetIterator = struct {
@@ -1123,8 +1090,113 @@ test "signer lookup falls back to trusted bundle when CMS cert set is empty" {
     try std.testing.expectEqualSlices(u8, cert_der, found);
     try std.testing.expectError(
         error.InvalidTsaExtendedKeyUsage,
-        verifyTimestampingExtendedKeyUsage(cert_der),
+        verifyTsaCertificate(cert_der, .optional),
     );
+}
+
+fn testDer(comptime tag: u8, comptime content: []const u8) *const [content.len + 2]u8 {
+    comptime std.debug.assert(content.len < 0x80);
+    return comptime &([_]u8{ tag, content.len } ++ content[0..content.len].*);
+}
+
+/// Extended key usage extension with the given DER `critical` field, purposes,
+/// and trailing bytes.
+fn testKeyUsage(
+    comptime critical: []const u8,
+    comptime purposes: []const u8,
+    comptime trailing: []const u8,
+) []const u8 {
+    return comptime testDer(0x30, testDer(0x06, &der.extension_oid.extended_key_usage) ++
+        critical ++ testDer(0x04, testDer(0x30, purposes)) ++ trailing);
+}
+
+/// Just enough of a certificate to hold `extensions`.
+fn testCertificate(comptime extensions: []const u8) []const u8 {
+    return comptime testDer(0x30, testDer(0x30, testDer(0xA3, testDer(0x30, extensions))));
+}
+
+test "TSA certificate must be an end entity reserved for timestamping" {
+    const timestamping = comptime testDer(0x06, &oid.timestamping);
+    const code_signing = "\x06\x08\x2B\x06\x01\x05\x05\x07\x03\x03";
+    const critical = "\x01\x01\xFF";
+    const is_ca = "\x30\x0F\x06\x03\x55\x1D\x13\x01\x01\xFF\x04\x05\x30\x03\x01\x01\xFF";
+    const end_entity = "\x30\x0C\x06\x03\x55\x1D\x13\x01\x01\xFF\x04\x02\x30\x00";
+    const key_usage_prefix = "\x30\x0B\x06\x03\x55\x1D\x0F\x04\x04\x03\x02";
+    const usage = comptime testKeyUsage(critical, timestamping, "");
+    const noncritical_usage = comptime testKeyUsage("", timestamping, "");
+
+    const Case = struct { cert: []const u8, optional: ?VerifyError, required: ?VerifyError };
+    const policy_cases = comptime [_]Case{
+        .{ .cert = testCertificate(usage), .optional = null, .required = null },
+        .{ .cert = testCertificate(usage ++ end_entity), .optional = null, .required = null },
+        // Not critical, by omission or explicitly.
+        .{
+            .cert = testCertificate(noncritical_usage),
+            .optional = null,
+            .required = error.InvalidTsaExtendedKeyUsage,
+        },
+        .{
+            .cert = testCertificate(testKeyUsage("\x01\x01\x00", timestamping, "")),
+            .optional = null,
+            .required = error.InvalidTsaExtendedKeyUsage,
+        },
+        // A timestamping CA is not a timestamp signer.
+        .{
+            .cert = testCertificate(usage ++ is_ca),
+            .optional = error.TsaCertificateIsAuthority,
+            .required = error.TsaCertificateIsAuthority,
+        },
+        .{
+            .cert = testCertificate(noncritical_usage ++ is_ca),
+            .optional = error.TsaCertificateIsAuthority,
+            .required = error.InvalidTsaExtendedKeyUsage,
+        },
+        // basicConstraints that starts with something other than cA.
+        .{
+            .cert = testCertificate(usage ++ "\x30\x0B\x06\x03\x55\x1D\x13\x04\x04\x30\x02\x05\x00"),
+            .optional = error.InvalidCertificateExtension,
+            .required = error.InvalidCertificateExtension,
+        },
+        // keyUsage must allow signatures: digitalSignature, nonRepudiation,
+        // then keyEncipherment.
+        .{ .cert = testCertificate(usage ++ key_usage_prefix ++ "\x07\x80"), .optional = null, .required = null },
+        .{ .cert = testCertificate(usage ++ key_usage_prefix ++ "\x06\x40"), .optional = null, .required = null },
+        .{
+            .cert = testCertificate(usage ++ key_usage_prefix ++ "\x05\x20"),
+            .optional = error.InvalidTsaKeyUsage,
+            .required = error.InvalidTsaKeyUsage,
+        },
+    };
+    for (policy_cases) |case| {
+        inline for (.{ .{ CriticalKeyUsage.optional, case.optional }, .{ CriticalKeyUsage.required, case.required } }) |policy| {
+            const result = verifyTsaCertificate(case.cert, policy[0]);
+            if (policy[1]) |expected| try std.testing.expectError(expected, result) else try result;
+        }
+    }
+
+    for (comptime [_][]const u8{
+        // Any purpose other than timestamping alone.
+        testCertificate(testKeyUsage(critical, timestamping ++ code_signing, "")),
+        testCertificate(testKeyUsage(critical, timestamping ++ timestamping, "")),
+        testCertificate(testKeyUsage(critical, code_signing, "")),
+        testCertificate(testKeyUsage(critical, "", "")),
+        testCertificate(end_entity),
+        // A second extended key usage extension, in either order.
+        testCertificate(usage ++ testKeyUsage(critical, code_signing, "")),
+        testCertificate(testKeyUsage(critical, code_signing, "") ++ usage),
+        // Malformed `critical` fields and trailing data.
+        testCertificate(testKeyUsage("\x01\x00", timestamping, "")),
+        testCertificate(testKeyUsage("\x01\x02\xFF\xFF", timestamping, "")),
+        testCertificate(testKeyUsage(critical, timestamping, "\x05\x00")),
+        // Extensions that follow an empty [3] field instead of being inside it.
+        testDer(0x30, testDer(0x30, testDer(0xA3, "") ++ testDer(0x30, usage))),
+        // Certificate and TBSCertificate that are not SEQUENCEs.
+        testDer(0x31, testDer(0x30, testDer(0xA3, testDer(0x30, usage)))),
+        testDer(0x30, testDer(0x31, testDer(0xA3, testDer(0x30, usage)))),
+    }) |cert| {
+        for ([_]CriticalKeyUsage{ .optional, .required }) |policy|
+            try std.testing.expectError(error.InvalidTsaExtendedKeyUsage, verifyTsaCertificate(cert, policy));
+    }
 }
 
 test "TSA chain requires every issuer to be a certificate authority" {
@@ -1146,7 +1218,7 @@ test "TSA chain requires every issuer to be a certificate authority" {
     );
 
     // The leaf's own key usage is correct; only its issuer is not a CA.
-    try verifyTimestampingExtendedKeyUsage(non_ca_tsa);
+    try verifyTsaCertificate(non_ca_tsa, .required);
     try std.testing.expectError(error.CertificateIssuerNotAuthorized, verifyChain(
         allocator,
         non_ca_tsa,
@@ -1154,6 +1226,26 @@ test "TSA chain requires every issuer to be a certificate authority" {
         trust,
         verify_at,
     ));
+}
+
+test "legacy countersignature accepts a TSA whose extended key usage is not critical" {
+    const allocator = std.testing.allocator;
+    const tsa = @embedFile("authenticode/testdata/chain/legacy-tsa.der");
+    const countersignature = @embedFile("authenticode/testdata/chain/legacy-countersignature.der");
+
+    var trust: Certificate.Bundle = .empty;
+    defer trust.deinit(allocator);
+    try trust.bytes.appendSlice(allocator, @embedFile("authenticode/testdata/chain/legacy-root.der"));
+    try trust.parseCert(allocator, 0, 0);
+
+    try std.testing.expectError(
+        error.InvalidTsaExtendedKeyUsage,
+        verifyTsaCertificate(tsa, .required),
+    );
+    try std.testing.expectEqual(
+        @as(i64, 1780315200), // 2026-06-01T12:00:00Z
+        try verifyLegacyCountersignature(allocator, countersignature, tsa, "ghr test signature", trust),
+    );
 }
 
 fn writeDerLength(writer: *std.Io.Writer, length: usize) !void {
@@ -1242,7 +1334,7 @@ test "malformed timestamp tokens are rejected without panicking" {
     }) |token| {
         try std.testing.expectError(
             error.InvalidDerElement,
-            verifyDetached(gpa, token, "message", empty_bundle, 0, .gen_time),
+            verifyDetached(gpa, token, "message", empty_bundle, 0, .gen_time, .optional),
         );
     }
 }
