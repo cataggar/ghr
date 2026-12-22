@@ -64,7 +64,8 @@ jobs:
     strategy:
       fail-fast: false
       # Mirror the non-Windows entries of release.yml so each rebuild
-      # uses the same os/target pairing as the original release.
+      # uses the same os/target pairing as current releases. Releases up
+      # to v0.10.5 built macos-arm64 on macos-15.
       matrix:
         include:
           - os: ubuntu-22.04
@@ -73,7 +74,7 @@ jobs:
           - os: ubuntu-22.04-arm
             target: aarch64-linux
             name: linux-arm64
-          - os: macos-15
+          - os: ubuntu-22.04
             target: aarch64-macos
             name: macos-arm64
           - os: ubuntu-22.04
