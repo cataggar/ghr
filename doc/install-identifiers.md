@@ -332,9 +332,9 @@ first platform or version token: `wazigl-aarch64-macos-1.0.0.tar.zst` is
   `owner/repo/<tool>` does not. The install then replaces it, and `ghr list`
   shows the `?id=` that reproduces it.
 
-The install is refused if `owner/repo/<tool>` was given to something else with
-`?id=`, or if the tool's name cannot be part of an ID, as with `clang+llvm`. Use
-`?id=` to choose another ID.
+Otherwise, the install is refused if `owner/repo/<tool>` was given to something
+else with `?id=`, or if the tool's name cannot be part of an ID, as with
+`clang+llvm`. Use `?id=` to choose another ID.
 
 Selectors resolve in this order: exact asset name, unique case-insensitive
 substring, then tool name. For a tool name, ghr selects the tool's wasm module if

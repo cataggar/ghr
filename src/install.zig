@@ -2538,10 +2538,13 @@ fn cacheRequestDefinition(
 
     try w.writeAll("{\"id\":");
     try writeCacheJsonString(w, request.id, false);
-    // A derived ID can still gain a tool segment that an equal explicit ID
-    // cannot, so the two must not share a cache entry.
-    if (request.source == .github_file and request.id_origin == .derived)
-        try w.writeAll(",\"id_origin\":\"derived\"");
+    if (request.source == .github_file) {
+        // A derived ID can still gain a tool segment that an equal explicit ID
+        // cannot, and a URL to the same file name never selects a tool. Neither
+        // may share a cache entry with this request.
+        if (request.id_origin == .derived) try w.writeAll(",\"id_origin\":\"derived\"");
+        if (release_mod.mayNameTool(request.source.github_file.file)) try w.writeAll(",\"may_name_tool\":true");
+    }
     try w.writeAll(",\"source\":");
     try writeCacheSource(allocator, w, request.source, options.github_host);
     try w.writeAll(",\"config\":{\"aliases\":[");
@@ -7183,6 +7186,13 @@ test "install cache key orders requests that share an id and separates derived i
     const explicit = try tInstallCacheKey(&.{ "o/wazig/wazigl", "?id=o/wazig" }, .{});
     defer t_alloc.free(explicit);
     try std.testing.expect(!std.mem.eql(u8, derived, explicit));
+
+    // A URL names one file, and never a tool.
+    const url = try tInstallCacheKey(&.{ "https://github.com/o/wazig/releases/download/v1/wazigl", "?id=t" }, .{});
+    defer t_alloc.free(url);
+    const tool = try tInstallCacheKey(&.{ "o/wazig/wazigl@v1", "?id=t" }, .{});
+    defer t_alloc.free(tool);
+    try std.testing.expect(!std.mem.eql(u8, url, tool));
 }
 
 test "a tool selected by name gets its own id unless its repository id already holds it" {

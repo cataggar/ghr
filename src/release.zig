@@ -1187,6 +1187,8 @@ const platform_words = [_]PlatformWord{
     .{ .text = "wasi", .os = .other },
     .{ .text = "emscripten", .os = .other },
     .{ .text = "x86_64", .arch = .x86_64 },
+    .{ .text = "x86-64", .arch = .x86_64 },
+    .{ .text = "x86.64", .arch = .x86_64 },
     .{ .text = "x64", .arch = .x86_64 },
     .{ .text = "amd64", .arch = .x86_64 },
     .{ .text = "aarch64", .arch = .aarch64 },
@@ -3589,6 +3591,8 @@ fn describeBuild(asset_name: []const u8) ?Build {
 /// than metadata about one (`.jsonl`) or a format it cannot extract (`.bz2`).
 fn isToolBuild(name: []const u8) bool {
     if (!isInstallableAsset(name) or isWasmAssetName(name)) return false;
+    // Squirrel's update list, as in `RELEASES-arm64-macos`.
+    if (std.ascii.eqlIgnoreCase(assetToolName(name), "RELEASES")) return false;
     if (archive.detectFormat(name) != .unknown) return true;
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return true;
     const extension = name[dot + 1 ..];
@@ -5557,6 +5561,7 @@ test "assetToolName cuts at the first platform or version token" {
         .{ "jq-macos14-arm64", "jq" },
         .{ "tool.linux-amd64.tar.gz", "tool" },
         .{ "bun-profile-linux-x64.zip", "bun-profile" },
+        .{ "dockerc_x86-64-gnu", "dockerc" },
         // Words that merely begin like a platform or a version.
         .{ "docker-credential-osxkeychain-v0.8.2.darwin-arm64", "docker-credential-osxkeychain" },
         .{ "docker-credential-wincred-v0.8.2.windows-amd64.exe", "docker-credential-wincred" },
@@ -5627,6 +5632,9 @@ test "selectAssetByName selects only builds that suit the host" {
         .{ .name = "llvm", .plat = t_macos_arm64, .assets = &.{
             "LLVM-23.1.8-Linux-X64.tar.xz", "LLVM-23.1.8-win64.exe", "LLVM-23.1.8-woa64.msi.jsonl",
         }, .expected = .no_platform_build },
+        .{ .name = "releases", .plat = t_macos_arm64, .assets = &.{
+            "RELEASES-arm64-macos", "RELEASES-x64-macos", "RELEASES-x64-win",
+        }, .expected = .ambiguous },
         // Formats that cannot be extracted.
         .{ .name = "restic", .plat = t_macos_arm64, .assets = &.{
             "restic-0.20.0.tar.gz",          "restic_0.20.0_darwin_arm64.bz2",
@@ -5705,6 +5713,12 @@ test "selectAssetByName selects only builds that suit the host" {
         .{ .name = "foo", .plat = t_linux_x64, .assets = &.{
             "foo-1.0.0-beta.1-x86_64-linux.tar.gz", "foo_1.0.0~beta.1-1_amd64.deb",
         }, .expected = .{ .tool = "foo-1.0.0-beta.1-x86_64-linux.tar.gz" } },
+        .{ .name = "dockerc", .plat = t_linux_x64, .assets = &.{
+            "dockerc_aarch64-gnu", "dockerc_x86-64-gnu",
+        }, .expected = .{ .tool = "dockerc_x86-64-gnu" } },
+        .{ .name = "dockerc", .plat = .{ .os = &.{"linux"}, .arch = &.{ "x86", "i686", "i386" }, .libc = .gnu }, .assets = &.{
+            "dockerc_aarch64-gnu", "dockerc_x86-64-gnu",
+        }, .expected = .no_platform_build },
         // Word sizes instead of architectures.
         .{ .name = "trivy", .plat = t_linux_x64, .assets = &.{
             "trivy_0.77.0_Linux-32bit.tar.gz", "trivy_0.77.0_Linux-64bit.tar.gz", "trivy_0.77.0_Linux-ARM64.tar.gz",
