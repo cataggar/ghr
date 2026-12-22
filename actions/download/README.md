@@ -32,7 +32,7 @@ verified content therefore invalidates the cache.
 
 | Input               | Default                          | Description |
 |---------------------|----------------------------------|-------------|
-| `tools`             | _(required)_                     | Newline-separated `owner/repo[@tag]` (or `owner/repo/file[@tag]`) specs. Empty lines and lines starting with `#` are ignored. |
+| `tools`             | _(required)_                     | Newline-separated `owner/repo[@tag]` (or `owner/repo/name[@tag]`, naming a tool or asset) specs. Empty lines and lines starting with `#` are ignored. |
 | `dest`              | `$RUNNER_TEMP/ghr-download`      | Directory to download (and optionally extract) into. |
 | `extract`           | `false`                          | Extract archive assets into `dest` after download. |
 | `strip-components`  | _(none)_                         | When `extract: true`, strip N leading path components. |

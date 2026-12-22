@@ -611,6 +611,30 @@ fn canonicalGitHubId(
     };
 }
 
+/// The derived ID of a native asset that `selector` picks by tool name:
+/// `<base_id>/<tool>`, so tools from one repository are separate units. Returns
+/// null when `base_id` applies instead: the selector is the full asset name or
+/// some other part of it, or the tool is named after the repository, which is
+/// what a bare `owner/repo` source installs. The result is allocator-owned.
+pub fn deriveToolId(
+    allocator: std.mem.Allocator,
+    base_id: []const u8,
+    repo: []const u8,
+    selector: []const u8,
+    asset_name: []const u8,
+) std.mem.Allocator.Error!?[]u8 {
+    if (std.mem.eql(u8, selector, asset_name)) return null;
+    const tool = release.assetToolName(asset_name);
+    if (!std.ascii.eqlIgnoreCase(selector, tool)) return null;
+    if (std.ascii.eqlIgnoreCase(tool, repo)) return null;
+    const joined = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_id, tool });
+    defer allocator.free(joined);
+    return canonicalizeId(allocator, joined) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// Validate and lowercase an explicit install ID.
 pub fn canonicalizeId(allocator: std.mem.Allocator, value: []const u8) Error![]u8 {
     if (value.len == 0) return error.InvalidIdEmpty;
@@ -664,6 +688,29 @@ test "legacy repo and bare minisign key normalize into one request" {
     try std.testing.expectEqual(IdOrigin.derived, parsed.items[0].id_origin);
     try std.testing.expectEqualStrings(test_key, parsed.items[0].config.minisign.?);
     try std.testing.expectEqual(@as(?usize, 1), parsed.items[0].original_tokens.bare_minisign);
+}
+
+test "deriveToolId names native tools other than the repository's own" {
+    const cases = [_]struct { repo: []const u8, selector: []const u8, asset: []const u8, id: ?[]const u8 }{
+        .{ .repo = "wazig", .selector = "wazigl", .asset = "wazigl-aarch64-macos-1.0.0.tar.zst", .id = "o/wazig/wazigl" },
+        .{ .repo = "wazig", .selector = "WaziGL", .asset = "wazigl-aarch64-macos-1.0.0.tar.zst", .id = "o/wazig/wazigl" },
+        .{ .repo = "wazig", .selector = "wazigl-aarch64", .asset = "wazigl-aarch64-macos-1.0.0.tar.zst", .id = null },
+        .{ .repo = "wazig", .selector = "wazigl.zip", .asset = "wazigl.zip", .id = null },
+        .{ .repo = "tools", .selector = "jq", .asset = "jq", .id = null },
+        .{ .repo = "Bat", .selector = "bat", .asset = "bat-v0.24.0-x86_64-linux.tar.gz", .id = null },
+        .{ .repo = "llvm", .selector = "clang+llvm", .asset = "clang+llvm-18.1.8-x86_64-linux.tar.xz", .id = null },
+    };
+    for (cases) |case| {
+        const base = try std.fmt.allocPrint(std.testing.allocator, "o/{s}", .{case.repo});
+        defer std.testing.allocator.free(base);
+        const id = try deriveToolId(std.testing.allocator, base, case.repo, case.selector, case.asset);
+        defer if (id) |v| std.testing.allocator.free(v);
+        if (case.id) |want| {
+            try std.testing.expectEqualStrings(want, id.?);
+        } else {
+            try std.testing.expectEqual(null, id);
+        }
+    }
 }
 
 test "query parses explicit id, ordered aliases, and minisign" {

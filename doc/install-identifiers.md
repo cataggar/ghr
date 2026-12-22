@@ -56,6 +56,8 @@ directory (`unit_path`) when writing the command's `.ghr` manifest (and by the
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare `ghr install owner/repo` prefers
 `.tar.zst`/`.tzst > .tar.xz`/`.txz > .tar.gz`/`.tgz > .zip > .wasm.zst > .wasm.xz > .wasm.gz > .wasm`.
+When a release publishes several modules and one is named after the repository,
+the bare form installs only that one. Otherwise it installs all of them.
 
 Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted
@@ -316,6 +318,23 @@ GitHub source specs may derive an ID as
 `lowercase(owner)/lowercase(repo)`. An explicit `id=` overrides that
 derivation. Generic URLs have no reliable repository identity and therefore
 require an explicit `id=`.
+
+A source of the form `owner/repo/<tool>` that selects a native asset by its tool
+name derives `owner/repo/<tool>`, so tools from one repository are separate
+units. The tool name is the asset name without its archive suffix, cut before the
+first platform or version token: `wazigl-aarch64-macos-1.0.0.tar.zst` is
+`wazigl`. The ID stays `owner/repo` when:
+
+- the selector is a full asset name, a different part of one, or a URL;
+- the tool is named after the repository, which is what the bare form installs;
+  or
+- `owner/repo` already holds that tool, for example from an older ghr. The
+  install then replaces it, and `ghr list` shows the `?id=` that reproduces it.
+
+Selectors resolve in this order: exact asset name, unique case-insensitive
+substring, then tool name. Among a tool's assets, ghr chooses as it does for a
+bare source: a wasm module with a manifest, else the build for the host. A tool
+without a build for the host is an error that lists the builds it has.
 
 The source does not own the ID namespace. Two IDs may refer to the same
 repository, tag, asset, or URL. Conversely, one ID may have only one live

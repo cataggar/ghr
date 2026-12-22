@@ -652,12 +652,15 @@ fn resolveTarget(
             var rel = try fetchRelease(ctx, opts, rs.owner, rs.repo, rs.tag);
             errdefer rel.deinit();
 
-            const asset = release_mod.findBestAsset(ctx.io, rel.parsed.value.assets) catch {
-                try err_w.print("error: no matching asset for this platform\n", .{});
-                try err_w.print("available assets:\n", .{});
-                for (rel.parsed.value.assets) |a| try err_w.print("  {s}\n", .{a.name});
-                try err_w.flush();
-                return error.AssetMatchFailed;
+            const asset = release_mod.findDefaultDownload(allocator, ctx.io, rel.parsed.value.assets, rs.repo) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoMatchingAsset => {
+                    try err_w.print("error: no matching asset for this platform\n", .{});
+                    try err_w.print("available assets:\n", .{});
+                    for (rel.parsed.value.assets) |a| try err_w.print("  {s}\n", .{a.name});
+                    try err_w.flush();
+                    return error.AssetMatchFailed;
+                },
             };
             const dl = release_mod.assetDownload(asset, ctx.auth_header != null);
             return .{
@@ -675,13 +678,10 @@ fn resolveTarget(
             var rel = try fetchRelease(ctx, opts, fs.owner, fs.repo, fs.tag);
             errdefer rel.deinit();
 
-            const m = release_mod.findAssetByName(allocator, rel.parsed.value.assets, fs.file) catch |err| {
-                try err_w.print("error: failed to match asset by name: {}\n", .{err});
-                try err_w.flush();
-                return error.AssetMatchFailed;
-            };
-            switch (m) {
-                .one => |asset| {
+            const selected = try release_mod.selectAssetByName(allocator, ctx.io, rel.parsed.value.assets, fs.file);
+            defer selected.deinit(allocator);
+            switch (selected) {
+                .asset, .tool => |asset| {
                     const dl = release_mod.assetDownload(asset, ctx.auth_header != null);
                     return .{
                         .download_url = dl.url,
@@ -694,22 +694,16 @@ fn resolveTarget(
                             .{ .owner = fs.owner, .repo = fs.repo },
                     };
                 },
-                .none => {
-                    try err_w.print("error: no asset matching '{s}' in {s}/{s}@{s}\n", .{
-                        fs.file, fs.owner, fs.repo, rel.parsed.value.tag_name,
-                    });
-                    try err_w.print("available assets:\n", .{});
-                    for (rel.parsed.value.assets) |a| try err_w.print("  {s}\n", .{a.name});
-                    try err_w.flush();
-                    return error.AssetMatchFailed;
-                },
-                .ambiguous => |list| {
-                    defer allocator.free(list);
-                    try err_w.print("error: '{s}' matches multiple assets in {s}/{s}@{s}:\n", .{
-                        fs.file, fs.owner, fs.repo, rel.parsed.value.tag_name,
-                    });
-                    for (list) |a| try err_w.print("  {s}\n", .{a.name});
-                    try err_w.flush();
+                .none, .no_platform_build, .ambiguous => {
+                    try release_mod.reportUnselectedAsset(
+                        err_w,
+                        selected,
+                        fs.file,
+                        fs.owner,
+                        fs.repo,
+                        rel.parsed.value.tag_name,
+                        rel.parsed.value.assets,
+                    );
                     return error.AssetMatchFailed;
                 },
             }
@@ -1025,6 +1019,7 @@ pub fn printDownloadUsage(w: *Writer) !void {
         \\
         \\Each <spec> is one of:
         \\    owner/repo[@tag]              Auto-pick the asset 'ghr install' would pick
+        \\    owner/repo/tool[@tag]         One tool's build for this platform
         \\    owner/repo/file[@tag]         Match a specific asset by name
         \\
         \\An optional minisign public key (56-char base64, starts with `RW` or
@@ -1032,9 +1027,10 @@ pub fn printDownloadUsage(w: *Writer) !void {
         \\overrides `--minisign` for that one download. Otherwise the global
         \\`--minisign <pubkey>` default applies to every spec.
         \\
-        \\Picks the asset that 'ghr install' would install (first form), or the
-        \\named asset (second form, exact match preferred, otherwise unique
-        \\substring). Downloads are auto-verified against any sigstore bundle
+        \\Picks the asset that 'ghr install' would install. A name selects an exact
+        \\asset, else a unique substring, else the tool with that name. A release
+        \\whose default is several wasm modules downloads the platform's asset
+        \\instead. Downloads are auto-verified against any sigstore bundle
         \\or checksum sidecar published with the release, and against any
         \\GitHub artifact attestation covering the downloaded digest. Pass a
         \\minisign key (inline or `--minisign`) to also require minisign
@@ -1064,6 +1060,7 @@ pub fn printDownloadUsage(w: *Writer) !void {
         \\
         \\EXAMPLES:
         \\    ghr download burntsushi/ripgrep@15.1.0
+        \\    ghr download wazig-dev/wazig/wazigl@v1.0.0-beta.1
         \\    ghr download burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0 --extract ./bin
         \\    ghr download jedisct1/minisign@0.12 RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
         \\

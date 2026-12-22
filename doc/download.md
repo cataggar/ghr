@@ -30,10 +30,14 @@ OPTIONS:
         --help                 Show this help
 ```
 
-Each `<spec>` is `owner/repo[@tag]` (auto-pick asset for the current
-OS/arch) or `owner/repo/file[@tag]` (exact match wins, otherwise a
-unique case-insensitive substring wins; multiple matches print the
-candidates). A 56-char `RW`/`RU`-prefixed base64 token immediately
+Each `<spec>` is `owner/repo[@tag]` or `owner/repo/name[@tag]`. The first
+picks the asset `ghr install` would; if that is several wasm modules, it
+picks the asset for the current OS/arch instead. In the second, an exact
+asset name wins, then a unique case-insensitive substring, then the tool
+with that name, using its build for the current OS/arch. For example,
+`ghr download wazig-dev/wazig/wazigl@v1.0.0-beta.1` fetches the `wazigl`
+archive for your platform. Anything else that matches several assets
+prints the candidates. A 56-char `RW`/`RU`-prefixed base64 token immediately
 after a spec is treated as that spec's minisign public key (overriding
 the global `--minisign <pubkey>` default for that single spec).
 Recognised archive formats: `.zip`, `.tar.gz`, `.tgz`, `.tar.xz`,

@@ -2338,10 +2338,9 @@ fn parseInstallRequests(
     errdefer parsed.deinit();
 
     try validateInstallOptions(parsed.items.len, bin_filters, err_w);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
     for (parsed.items, 0..) |request, i| {
-        if ((try seen.getOrPut(allocator, request.id)).found_existing) {
+        for (parsed.items[0..i]) |earlier| {
+            if (!requestsRepeatId(earlier, request)) continue;
             try err_w.print(
                 "error: install request {d} repeats id '{s}' in the same invocation\n",
                 .{ i + 1, request.id },
@@ -2352,6 +2351,26 @@ fn parseInstallRequests(
         }
     }
     return parsed;
+}
+
+/// True when two requests are known to install the same ID. Different files of
+/// one repository share a derived ID here but may resolve to separate units
+/// (`owner/repo/<tool>`), so those wait for `ensureInvocationIdAvailable`.
+fn requestsRepeatId(a: install_request.InstallRequest, b: install_request.InstallRequest) bool {
+    if (!std.mem.eql(u8, a.id, b.id)) return false;
+    if (a.id_origin == .explicit or b.id_origin == .explicit) return true;
+    const a_file = requestedFileName(a.source) orelse return requestedFileName(b.source) == null;
+    const b_file = requestedFileName(b.source) orelse return false;
+    return std.ascii.eqlIgnoreCase(a_file, b_file);
+}
+
+/// The file named by a GitHub source, or null for a bare `owner/repo`.
+fn requestedFileName(source: install_request.Source) ?[]const u8 {
+    return switch (source) {
+        .github_repo => null,
+        .github_file => |file| file.file,
+        .github_release_url, .generic_url => |url| std.fs.path.basenamePosix(url),
+    };
 }
 
 fn writeCacheJsonString(w: *Writer, value: []const u8, ascii_lower: bool) !void {
@@ -2452,14 +2471,6 @@ fn writeCacheSource(
     }
 }
 
-fn cacheRequestLessThan(
-    _: void,
-    a: *const install_request.InstallRequest,
-    b: *const install_request.InstallRequest,
-) bool {
-    return std.mem.order(u8, a.id, b.id) == .lt;
-}
-
 fn cacheAliasLessThan(_: void, a: install_request.Alias, b: install_request.Alias) bool {
     return switch (std.mem.order(u8, a.source, b.source)) {
         .lt => true,
@@ -2479,15 +2490,17 @@ fn writeInstallCacheMaterial(
     options: InstallOptions,
     host_libc: ?release_mod.Libc,
 ) !void {
-    const requests = try allocator.alloc(*const install_request.InstallRequest, parsed.items.len);
-    defer allocator.free(requests);
-    for (parsed.items, 0..) |*request, i| requests[i] = request;
-    std.mem.sort(*const install_request.InstallRequest, requests, {}, cacheRequestLessThan);
-
-    const selected = try allocator.alloc([]const u8, options.bin_filters.len);
-    defer allocator.free(selected);
-    @memcpy(selected, options.bin_filters);
-    std.mem.sort([]const u8, selected, {}, cacheStringLessThan);
+    // Requests may share an ID until they resolve, so order them by their whole
+    // rendered definition, which starts with the ID.
+    const definitions = try allocator.alloc([]const u8, parsed.items.len);
+    defer allocator.free(definitions);
+    var rendered: usize = 0;
+    defer for (definitions[0..rendered]) |definition| allocator.free(definition);
+    for (parsed.items) |*request| {
+        definitions[rendered] = try cacheRequestDefinition(allocator, request, options);
+        rendered += 1;
+    }
+    std.mem.sort([]const u8, definitions, {}, cacheStringLessThan);
 
     try w.print(
         "{{\"schema\":1,\"form\":\"install-cache-key\",\"target\":{{\"os\":\"{t}\",\"arch\":\"{t}\",\"abi\":\"{t}\"",
@@ -2507,56 +2520,84 @@ fn writeInstallCacheMaterial(
             install_state_write.layout_generation,
         },
     );
-    for (requests, 0..) |request, request_index| {
-        if (request_index > 0) try w.writeByte(',');
-        try w.writeAll("{\"id\":");
-        try writeCacheJsonString(w, request.id, false);
-        try w.writeAll(",\"source\":");
-        try writeCacheSource(allocator, w, request.source, options.github_host);
-        try w.writeAll(",\"config\":{\"aliases\":[");
-
-        const aliases = try allocator.alloc(install_request.Alias, request.config.aliases.len);
-        defer allocator.free(aliases);
-        @memcpy(aliases, request.config.aliases);
-        std.mem.sort(install_request.Alias, aliases, {}, cacheAliasLessThan);
-        for (aliases, 0..) |alias, alias_index| {
-            if (alias_index > 0) try w.writeByte(',');
-            try w.writeAll("{\"from\":");
-            try writeCacheJsonString(w, alias.source, false);
-            try w.writeAll(",\"to\":");
-            try writeCacheJsonString(w, alias.published, false);
-            try w.writeByte('}');
-        }
-
-        try w.writeAll("],\"selected_commands\":[");
-        for (selected, 0..) |name, selected_index| {
-            if (selected_index > 0) try w.writeByte(',');
-            try writeCacheJsonString(w, name, false);
-        }
-        try w.writeAll("],\"minisign\":");
-        try writeCacheOptionalString(
-            w,
-            request.config.minisign orelse options.minisign_pubkey_b64,
-        );
-        try w.print(
-            ",\"verification_policy\":{{\"skip_verify\":{},\"skip_checksum\":{},\"skip_minisign\":{},\"skip_sigstore\":{},\"skip_attestation\":{},\"skip_authenticode\":{}}}}}}}",
-            .{
-                options.gates.skip_verify,
-                options.gates.skip_checksum,
-                options.gates.skip_minisign,
-                options.gates.skip_sigstore,
-                options.gates.skip_attestation,
-                options.gates.skip_authenticode,
-            },
-        );
+    for (definitions, 0..) |definition, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll(definition);
     }
     try w.writeAll("]}");
+}
+
+fn cacheRequestDefinition(
+    allocator: std.mem.Allocator,
+    request: *const install_request.InstallRequest,
+    options: InstallOptions,
+) ![]u8 {
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+
+    try w.writeAll("{\"id\":");
+    try writeCacheJsonString(w, request.id, false);
+    // A derived ID can still gain a tool segment that an equal explicit ID
+    // cannot, so the two must not share a cache entry.
+    if (request.source == .github_file and request.id_origin == .derived)
+        try w.writeAll(",\"id_origin\":\"derived\"");
+    try w.writeAll(",\"source\":");
+    try writeCacheSource(allocator, w, request.source, options.github_host);
+    try w.writeAll(",\"config\":{\"aliases\":[");
+
+    const aliases = try allocator.dupe(install_request.Alias, request.config.aliases);
+    defer allocator.free(aliases);
+    std.mem.sort(install_request.Alias, aliases, {}, cacheAliasLessThan);
+    for (aliases, 0..) |alias, alias_index| {
+        if (alias_index > 0) try w.writeByte(',');
+        try w.writeAll("{\"from\":");
+        try writeCacheJsonString(w, alias.source, false);
+        try w.writeAll(",\"to\":");
+        try writeCacheJsonString(w, alias.published, false);
+        try w.writeByte('}');
+    }
+
+    const selected = try allocator.dupe([]const u8, options.bin_filters);
+    defer allocator.free(selected);
+    std.mem.sort([]const u8, selected, {}, cacheStringLessThan);
+    try w.writeAll("],\"selected_commands\":[");
+    for (selected, 0..) |name, selected_index| {
+        if (selected_index > 0) try w.writeByte(',');
+        try writeCacheJsonString(w, name, false);
+    }
+    try w.writeAll("],\"minisign\":");
+    try writeCacheOptionalString(
+        w,
+        request.config.minisign orelse options.minisign_pubkey_b64,
+    );
+    try w.print(
+        ",\"verification_policy\":{{\"skip_verify\":{},\"skip_checksum\":{},\"skip_minisign\":{},\"skip_sigstore\":{},\"skip_attestation\":{},\"skip_authenticode\":{}}}}}}}",
+        .{
+            options.gates.skip_verify,
+            options.gates.skip_checksum,
+            options.gates.skip_minisign,
+            options.gates.skip_sigstore,
+            options.gates.skip_attestation,
+            options.gates.skip_authenticode,
+        },
+    );
+    return out.toOwnedSlice();
+}
+
+/// True when the asset a request selects can depend on the host platform.
+fn autoSelectsPlatform(source: install_request.Source) bool {
+    return switch (source) {
+        .github_repo => true,
+        .github_file => |file| release_mod.mayNameTool(file.file),
+        .github_release_url, .generic_url => false,
+    };
 }
 
 /// Print a deterministic SHA-256 cache key for normalized install requests.
 /// Performs no network access, shares parsing and duplicate-ID validation with
 /// a real install, and on Linux lazily includes the runtime host libc when at
-/// least one request uses platform auto-selection (`.github_repo`).
+/// least one request uses platform auto-selection.
 pub fn cmdInstallCacheKey(
     allocator: std.mem.Allocator,
     io: Io,
@@ -2582,17 +2623,9 @@ pub fn cmdInstallCacheKey(
         return error.InvalidInstallRequest;
     }
 
-    var has_auto_repo_request = false;
-    for (parsed.items) |request| {
-        if (request.source == .github_repo) {
-            has_auto_repo_request = true;
-            break;
-        }
-    }
-    const host_libc: ?release_mod.Libc = if (has_auto_repo_request)
-        release_mod.detectHostLibcCached(io)
-    else
-        null;
+    const host_libc: ?release_mod.Libc = for (parsed.items) |request| {
+        if (autoSelectsPlatform(request.source)) break release_mod.detectHostLibcCached(io);
+    } else null;
 
     var material = std.Io.Writer.Allocating.init(allocator);
     defer material.deinit();
@@ -2804,7 +2837,7 @@ fn stageRequest(
 
     var primary_assets: std.ArrayListUnmanaged(release_mod.Asset) = .empty;
     defer primary_assets.deinit(allocator);
-    try selectPrimaryAssets(ctx, spec, release.parsed.value, requested_file, tag_name, &primary_assets);
+    const by_tool_name = try selectPrimaryAssets(ctx, spec, release.parsed.value, request.source, requested_file, tag_name, &primary_assets);
 
     const repository: attestation.Repository = release_mod.canonicalRepositoryForHost(release.parsed.value, ctx.github_host) orelse
         .{ .owner = spec.owner, .repo = spec.repo };
@@ -2832,11 +2865,18 @@ fn stageRequest(
         return;
     }
 
+    const primary_name = primary_assets.items[0].name;
+    const unit_id = try archiveUnitId(ctx, request, spec, primary_name);
+    defer allocator.free(unit_id);
+    var unit_request = request;
+    unit_request.id = unit_id;
+
     try stageArchiveUnit(
         ctx,
-        request,
+        unit_request,
         spec,
         requested_file,
+        if (by_tool_name) release_mod.assetToolName(primary_name) else spec.repo,
         tag_name,
         release.parsed.value.assets,
         primary_assets.items,
@@ -2846,54 +2886,93 @@ fn stageRequest(
     );
 }
 
-/// Build the list of assets one GitHub request installs, exactly as the
-/// pre-ID installer did: an explicit file selector, else every wasm module that
-/// ships a companion `.ghr` manifest, else one platform auto-pick.
+/// The ID a native asset installs under, allocator-owned. A tool selected by
+/// name derives `owner/repo/<tool>` (see `install_request.deriveToolId`), unless
+/// that tool is already installed as `owner/repo`, which it then replaces.
+fn archiveUnitId(
+    ctx: *const InstallContext,
+    request: install_request.InstallRequest,
+    spec: Spec,
+    asset_name: []const u8,
+) ![]u8 {
+    const allocator = ctx.allocator;
+    if (request.id_origin == .explicit or request.source != .github_file)
+        return allocator.dupe(u8, request.id);
+    const selector = request.source.github_file.file;
+    const tool_id = (try install_request.deriveToolId(allocator, request.id, spec.repo, selector, asset_name)) orelse
+        return allocator.dupe(u8, request.id);
+    errdefer allocator.free(tool_id);
+
+    // Unreadable install state is reported by `planAndCommit`.
+    var inventory = install_state.scan(allocator, ctx.io, ctx.dirs.tools, .{ .platform = host_platform }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return tool_id,
+    };
+    defer inventory.deinit(allocator);
+    if (findRecord(inventory, tool_id) != null) return tool_id;
+    const repo_unit = findRecord(inventory, request.id) orelse return tool_id;
+    if (!recordHoldsTool(repo_unit, spec, selector)) return tool_id;
+
+    const repo_id = try allocator.dupe(u8, request.id);
+    allocator.free(tool_id);
+    return repo_id;
+}
+
+/// True when `rec`, installed from `spec`'s repository, contains the tool that
+/// `selector` names.
+fn recordHoldsTool(rec: install_state.InventoryRecord, spec: Spec, selector: []const u8) bool {
+    if (rec.source) |source| {
+        if (source.kind != .github) return false;
+        if (!std.ascii.eqlIgnoreCase(source.owner orelse return false, spec.owner)) return false;
+        if (!std.ascii.eqlIgnoreCase(source.repo orelse return false, spec.repo)) return false;
+        if (source.asset_selector) |previous| {
+            if (std.ascii.eqlIgnoreCase(previous, selector)) return true;
+        }
+    }
+    const asset = (if (rec.resolved) |resolved| resolved.asset else rec.asset) orelse return false;
+    return std.ascii.eqlIgnoreCase(release_mod.assetToolName(asset), selector);
+}
+
+/// Build the list of assets one GitHub request installs: the selected file or
+/// tool, else the default wasm modules that ship a companion `.ghr` manifest,
+/// else one platform auto-pick. Returns true when a tool name selected the
+/// asset from among several that matched.
 fn selectPrimaryAssets(
     ctx: *const InstallContext,
     spec: Spec,
     release: release_mod.Release,
+    source: install_request.Source,
     requested_file: ?[]const u8,
     tag_name: []const u8,
     out: *std.ArrayListUnmanaged(release_mod.Asset),
-) !void {
+) !bool {
     const allocator = ctx.allocator;
     const err_w = ctx.err_w;
 
     if (requested_file) |fname| {
-        const m = release_mod.findAssetByName(allocator, release.assets, fname) catch |err| {
-            try err_w.print("error: failed to match asset by name: {}\n", .{err});
-            try err_w.flush();
-            return error.InstallStepFailed;
+        // A URL names one published file, never a tool.
+        const selected: release_mod.NamedAsset = if (source == .github_file)
+            try release_mod.selectAssetByName(allocator, ctx.io, release.assets, fname)
+        else switch (try release_mod.findAssetByName(allocator, release.assets, fname)) {
+            .one => |a| .{ .asset = a },
+            .none => .none,
+            .ambiguous => |list| .{ .ambiguous = list },
         };
-        switch (m) {
-            .one => |a| try out.append(allocator, a),
-            .none => {
-                try err_w.print("error: no asset matching '{s}' in {s}/{s}@{s}\n", .{
-                    fname, spec.owner, spec.repo, tag_name,
-                });
-                try err_w.print("available assets:\n", .{});
-                for (release.assets) |a| try err_w.print("  {s}\n", .{a.name});
-                try err_w.flush();
-                return error.InstallStepFailed;
-            },
-            .ambiguous => |list| {
-                defer allocator.free(list);
-                try err_w.print("error: '{s}' matches multiple assets in {s}/{s}@{s}:\n", .{
-                    fname, spec.owner, spec.repo, tag_name,
-                });
-                for (list) |a| try err_w.print("  {s}\n", .{a.name});
-                try err_w.flush();
+        defer selected.deinit(allocator);
+        switch (selected) {
+            .asset, .tool => |a| try out.append(allocator, a),
+            .none, .no_platform_build, .ambiguous => {
+                try release_mod.reportUnselectedAsset(err_w, selected, fname, spec.owner, spec.repo, tag_name, release.assets);
                 return error.InstallStepFailed;
             },
         }
-        return;
+        return selected == .tool;
     }
 
-    const wasm_mods = try release_mod.wasmModulesWithManifest(allocator, release.assets);
+    const wasm_mods = try release_mod.defaultWasmModules(allocator, release.assets, spec.repo);
     defer allocator.free(wasm_mods);
     for (wasm_mods) |a| try out.append(allocator, a);
-    if (out.items.len > 0) return;
+    if (out.items.len > 0) return false;
 
     const a = findBestAsset(ctx.io, release.assets) catch {
         try err_w.print("error: no matching asset for this platform\n", .{});
@@ -2903,6 +2982,7 @@ fn selectPrimaryAssets(
         return error.InstallStepFailed;
     };
     try out.append(allocator, a);
+    return false;
 }
 
 /// Non-sensitive provenance for one resolved GitHub asset. A signed or
@@ -3129,11 +3209,13 @@ fn discoverStagedCommands(
     }
 }
 
+/// `tool_name` names a bare executable whose asset name does not reveal one.
 fn stageArchiveUnit(
     ctx: *const InstallContext,
     request: install_request.InstallRequest,
     spec: Spec,
     requested_file: ?[]const u8,
+    tool_name: []const u8,
     tag_name: []const u8,
     assets: []const release_mod.Asset,
     primary_assets: []const release_mod.Asset,
@@ -3228,7 +3310,7 @@ fn stageArchiveUnit(
             .unknown => {
                 try w.print("staging ...\n", .{});
                 try w.flush();
-                const exe_name = try deriveBareBinaryName(allocator, asset.name, spec.repo, host_is_windows);
+                const exe_name = try deriveBareBinaryName(allocator, asset.name, tool_name, host_is_windows);
                 defer allocator.free(exe_name);
                 stageBareExecutable(allocator, io, d.cache, asset.name, stage_dir, exe_name) catch |err| {
                     try err_w.print(
@@ -7044,6 +7126,89 @@ test "install cache key covers identity source configuration and policy" {
     }
 }
 
+test "one invocation may name several tools of a repository but not repeat one" {
+    var err_out = std.Io.Writer.Allocating.init(t_alloc);
+    defer err_out.deinit();
+
+    const distinct = [_][]const []const u8{
+        &.{ "o/wazig", "o/wazig/wazigl", "o/wazig/wazigc" },
+        &.{ "o/wazig@v1", "o/wazig/wazigl@v2" },
+        &.{ "o/r/a.wasm", "https://github.com/o/r/releases/download/v1/b.wasm" },
+    };
+    for (distinct) |tokens| {
+        var parsed = try parseInstallRequests(t_alloc, tokens, &.{}, auth.default_github_host, &err_out.writer);
+        parsed.deinit();
+    }
+
+    const repeated = [_][]const []const u8{
+        &.{ "o/r", "O/R@v2" },
+        &.{ "o/r/tool", "o/r/Tool@v2" },
+        &.{ "o/r/a.zip", "https://github.com/o/r/releases/download/v1/a.zip" },
+        &.{ "o/r/tool", "x/y", "?id=o/r" },
+        &.{ "o/r/a.zip", "?id=t", "o/r/b.zip", "?id=t" },
+    };
+    for (repeated) |tokens| {
+        try std.testing.expectError(
+            error.InvalidInstallRequest,
+            parseInstallRequests(t_alloc, tokens, &.{}, auth.default_github_host, &err_out.writer),
+        );
+    }
+}
+
+test "install cache key orders requests that share an id and separates derived ids" {
+    const first = try tInstallCacheKey(&.{ "o/wazig", "o/wazig/wazigl", "o/wazig/wazigc" }, .{});
+    defer t_alloc.free(first);
+    const reordered = try tInstallCacheKey(&.{ "o/wazig/wazigc", "o/wazig", "o/wazig/wazigl" }, .{});
+    defer t_alloc.free(reordered);
+    try std.testing.expectEqualStrings(first, reordered);
+
+    // The explicit id stays `o/wazig`; the derived one becomes `o/wazig/wazigl`.
+    const derived = try tInstallCacheKey(&.{"o/wazig/wazigl"}, .{});
+    defer t_alloc.free(derived);
+    const explicit = try tInstallCacheKey(&.{ "o/wazig/wazigl", "?id=o/wazig" }, .{});
+    defer t_alloc.free(explicit);
+    try std.testing.expect(!std.mem.eql(u8, derived, explicit));
+}
+
+test "a tool selected by name gets its own id unless its repository id already holds it" {
+    if (host_is_windows) return error.SkipZigTest;
+    const asset = "wazigl-aarch64-macos-1.0.0.tar.zst";
+    const spec: Spec = .{ .owner = "example", .repo = "tool", .tag = null };
+    const cases = [_]struct {
+        tokens: []const []const u8 = &.{"example/tool/wazigl"},
+        /// Asset and selector already installed as `example/tool`.
+        installed: ?struct { asset: []const u8, selector: ?[]const u8 = null, repo: []const u8 = "tool" } = null,
+        id: []const u8,
+    }{
+        .{ .id = "example/tool/wazigl" },
+        .{ .tokens = &.{ "example/tool/wazigl", "?id=mine" }, .id = "mine" },
+        .{ .tokens = &.{"example/tool/wazigl-aarch64"}, .id = "example/tool" },
+        .{ .tokens = &.{"https://github.com/example/tool/releases/download/v1/wazigl"}, .id = "example/tool" },
+        .{ .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst" }, .id = "example/tool" },
+        .{ .installed = .{ .asset = "renamed.zip", .selector = "wazigl" }, .id = "example/tool" },
+        .{ .installed = .{ .asset = "wazigc-aarch64-macos-0.9.0.tar.zst" }, .id = "example/tool/wazigl" },
+        .{ .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst", .repo = "fork" }, .id = "example/tool/wazigl" },
+    };
+    for (cases) |case| {
+        var store = try TestStore.init();
+        defer store.deinit();
+        const ctx = store.ctx();
+        if (case.installed) |installed| {
+            const unit = try tStageUnit(&ctx, "example/tool", &.{"bin/x"}, &.{});
+            defer unit.destroy();
+            unit.source.repo = installed.repo;
+            unit.source.asset_selector = installed.selector;
+            unit.resolved.asset = installed.asset;
+            try tCommit(&ctx, &.{unit});
+        }
+        var parsed = try parseInstallRequests(t_alloc, case.tokens, &.{}, auth.default_github_host, &store.err.writer);
+        defer parsed.deinit();
+        const id = try archiveUnitId(&ctx, parsed.items[0], spec, asset);
+        defer t_alloc.free(id);
+        try std.testing.expectEqualStrings(case.id, id);
+    }
+}
+
 test "install cache key preserves plus in query minisign material" {
     const minisign_key = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U";
     const query = try tInstallCacheKey(
@@ -7101,6 +7266,9 @@ test "install cache material separates gnu and musl host libc and omits it for p
     try std.testing.expect(!std.mem.eql(u8, gnu_mat.written(), musl_mat.written()));
     try std.testing.expect(std.mem.indexOf(u8, gnu_mat.written(), "\"host_libc\":\"gnu\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, musl_mat.written(), "\"host_libc\":\"musl\"") != null);
+
+    try std.testing.expect(autoSelectsPlatform(.{ .github_file = try release_mod.parseFileSpec("oven-sh/bun/bun") }));
+    try std.testing.expect(!autoSelectsPlatform(.{ .github_file = try release_mod.parseFileSpec("oven-sh/bun/bun-linux-aarch64.zip") }));
 
     var file_parsed = try parseInstallRequests(t_alloc, &.{"oven-sh/bun/bun-linux-aarch64.zip@bun-v1.4.4"}, &.{}, auth.default_github_host, &err_out.writer);
     defer file_parsed.deinit();
@@ -9477,7 +9645,7 @@ test "stageArchiveUnit cleans up cache on download, verification, extraction fai
         defer tDestroyStagedUnits(&staged);
         try std.testing.expectError(
             error.InstallStepFailed,
-            stageArchiveUnit(&ctx, req, spec, null, "v1.0.0", &assets, &assets, null, repo, &staged),
+            stageArchiveUnit(&ctx, req, spec, null, spec.repo, "v1.0.0", &assets, &assets, null, repo, &staged),
         );
         try tExpectCacheEmpty(&store);
     }
@@ -9496,7 +9664,7 @@ test "stageArchiveUnit cleans up cache on download, verification, extraction fai
         defer tDestroyStagedUnits(&staged);
         try std.testing.expectError(
             error.InstallStepFailed,
-            stageArchiveUnit(&ctx, req, spec, null, "v1.0.0", &assets, &assets, null, repo, &staged),
+            stageArchiveUnit(&ctx, req, spec, null, spec.repo, "v1.0.0", &assets, &assets, null, repo, &staged),
         );
         try tExpectCacheEmpty(&store);
     }
@@ -9512,7 +9680,7 @@ test "stageArchiveUnit cleans up cache on download, verification, extraction fai
         defer tDestroyStagedUnits(&staged);
         try std.testing.expectError(
             error.InstallStepFailed,
-            stageArchiveUnit(&ctx, req, spec, null, "v1.0.0", &assets, &assets, null, repo, &staged),
+            stageArchiveUnit(&ctx, req, spec, null, spec.repo, "v1.0.0", &assets, &assets, null, repo, &staged),
         );
         try tExpectCacheEmpty(&store);
     }
@@ -9526,7 +9694,7 @@ test "stageArchiveUnit cleans up cache on download, verification, extraction fai
         };
         var staged: std.ArrayListUnmanaged(*StagedUnit) = .empty;
         defer tDestroyStagedUnits(&staged);
-        try stageArchiveUnit(&ctx, req, spec, null, "v1.0.0", &assets, &assets, null, repo, &staged);
+        try stageArchiveUnit(&ctx, req, spec, null, spec.repo, "v1.0.0", &assets, &assets, null, repo, &staged);
         try tExpectCacheEmpty(&store);
         try tCommit(&ctx, staged.items);
         try tExpectCacheEmpty(&store);

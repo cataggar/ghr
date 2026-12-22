@@ -734,14 +734,16 @@ fn printInstallUsage(w: *Writer) !void {
         \\
         \\Each <source> is one of:
         \\    owner/repo[@tag]              Auto-pick the best asset for this platform
+        \\    owner/repo/tool[@tag]         Install one tool's build for this platform
         \\    owner/repo/file[@tag]         Install a specific asset by name
         \\    https://github.com/.../download/<tag>/<file>
         \\                                  A GitHub release download URL
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
         \\
         \\An install id is the stable name used by list and uninstall. GitHub
-        \\sources derive `lowercase(owner)/lowercase(repo)`; a direct URL has no
-        \\repository identity and must set one explicitly.
+        \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a
+        \\tool selected by name; a direct URL has no repository identity and must
+        \\set one explicitly.
         \\
         \\An optional quoted query token configures the source it follows:
         \\    "?id=<id>"                    Explicit stable install id
@@ -790,6 +792,9 @@ fn printInstallUsage(w: *Writer) !void {
         \\
         \\EXAMPLES:
         \\    ghr install burntsushi/ripgrep@15.1.0
+        \\    ghr install wazig-dev/wazig
+        \\    ghr install wazig-dev/wazig/wazigl
+        \\    ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
         \\    ghr install azuread/microsoft-authentication-cli --bin azureauth
         \\    ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
         \\    ghr install jedisct1/minisign@0.12 RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
@@ -1067,14 +1072,22 @@ fn renderListArguments(allocator: std.mem.Allocator, rec: install_state.Inventor
                     request_id = request_id[0 .. request_id.len - stem.len - 1];
                 }
             }
-            if (!std.ascii.eqlIgnoreCase(request_id, repo_id)) {
-                try beginInstallQueryPair(&query, "id");
-                try writePercentEncoded(&query.writer, request_id, "/:+=");
-            }
             const selector_needs_url = if (src.asset_selector) |selector|
                 std.mem.indexOfAny(u8, selector, "@?") != null
             else
                 false;
+            // The ID a fresh install of this source would derive.
+            const tool_id: ?[]const u8 = tool_id: {
+                if (is_wasm_unit or selector_needs_url) break :tool_id null;
+                const selector = src.asset_selector orelse break :tool_id null;
+                const asset = (if (rec.resolved) |resolved| resolved.asset else null) orelse break :tool_id null;
+                break :tool_id try install_request.deriveToolId(allocator, repo_id, repo, selector, asset);
+            };
+            defer if (tool_id) |value| allocator.free(value);
+            if (!std.ascii.eqlIgnoreCase(request_id, tool_id orelse repo_id)) {
+                try beginInstallQueryPair(&query, "id");
+                try writePercentEncoded(&query.writer, request_id, "/:+=");
+            }
             if (selector_needs_url) {
                 const pinned_tag = tag orelse return error.UnrepresentableInstallSource;
                 try source.writer.print("https://github.com/{s}/{s}/releases/download/", .{ owner, repo });
@@ -1683,6 +1696,44 @@ test "list --tags reproduces wasm parent IDs instead of appending the stem twice
     }
 }
 
+test "list omits the id only when the selected tool would derive it" {
+    var rec = tV2Record();
+    rec.source.?.owner = "wazig-dev";
+    rec.source.?.repo = "wazig";
+    rec.resolved.?.tag = "v1.0.0-beta.1";
+    rec.resolved.?.asset = "wazigl-aarch64-macos-1.0.0-beta.1.tar.zst";
+    const cases = [_]struct { id: []const u8, selector: []const u8, line: []const u8 }{
+        .{
+            .id = "wazig-dev/wazig/wazigl",
+            .selector = "wazigl",
+            .line = "wazig-dev/wazig/wazigl@v1.0.0-beta.1\n",
+        },
+        .{
+            .id = "wazig-dev/wazig",
+            .selector = "wazigl",
+            .line = "wazig-dev/wazig/wazigl@v1.0.0-beta.1 ?id=wazig-dev/wazig\n",
+        },
+        .{
+            .id = "wazig-dev/wazig",
+            .selector = "wazigl-aarch64-macos",
+            .line = "wazig-dev/wazig/wazigl-aarch64-macos@v1.0.0-beta.1\n",
+        },
+        .{
+            .id = "wazig-dev/wazig/wazigl",
+            .selector = "wazigl-aarch64-macos",
+            .line = "wazig-dev/wazig/wazigl-aarch64-macos@v1.0.0-beta.1 ?id=wazig-dev/wazig/wazigl\n",
+        },
+    };
+    for (cases) |case| {
+        rec.id = case.id;
+        rec.source.?.asset_selector = case.selector;
+        var records = [_]install_state.InventoryRecord{rec};
+        const text = try tListRender(&records, .tags);
+        defer t_list_alloc.free(text);
+        try std.testing.expectEqualStrings(case.line, text);
+    }
+}
+
 test "list --tags falls back to release URLs for selectors not supported by file specs" {
     var rec = tV2Record();
     rec.id = "cataggar/zig";
@@ -1908,7 +1959,7 @@ fn printUsage(w: *Writer) !void {
         \\    version                              Print version and exit
         \\
         \\Each <source> is `owner/repo[@tag]` (auto-pick asset),
-        \\`owner/repo/file[@tag]` (specific asset), a GitHub release URL, or a
+        \\`owner/repo/name[@tag]` (tool or asset), a GitHub release URL, or a
         \\direct URL with an explicit `"?id=<id>"`.
         \\Run 'ghr <COMMAND> --help' to show help for a specific command.
         \\

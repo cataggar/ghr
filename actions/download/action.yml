@@ -11,8 +11,8 @@ inputs:
   tools:
     description: >-
       Newline-separated list of release specs to download. Each entry is
-      `owner/repo[@tag]` (auto-pick asset) or `owner/repo/file[@tag]`
-      (specific asset). Lines that are empty or start with `#` are
+      `owner/repo[@tag]` (auto-pick asset) or `owner/repo/name[@tag]`
+      (specific tool or asset). Lines that are empty or start with `#` are
       ignored.
     required: true
   dest:
@@ -216,10 +216,13 @@ runs:
             if [[ "$spec" != http://* && "$spec" != https://* ]]; then
               base_spec="${spec%%@*}"
               slash_stripped="${base_spec//[^\/]/}"
-              if [[ "${#slash_stripped}" -eq 1 ]]; then
-                needs_host_libc=1
-                break
-              fi
+              # A bare repository or a tool name picks a platform build; a full
+              # archive name does not.
+              case "${#slash_stripped}:${base_spec,,}" in
+                1:*) needs_host_libc=1; break ;;
+                2:*.zip|2:*.tgz|2:*.txz|2:*.tzst|2:*.tar.*|2:*.deb|2:*.exe|2:*.wasm|2:*.wasm.*) ;;
+                2:*) needs_host_libc=1; break ;;
+              esac
             fi
           done
           if (( needs_host_libc )); then
