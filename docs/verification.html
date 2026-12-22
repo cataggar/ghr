@@ -364,7 +364,16 @@ root, and bind <code>TSTInfo.messageImprint</code> to <code>sha256(signer signat
 <code>genTime</code>, the same clock used for the signer chain — timestamp
 authorities rotate their certificates too, and an archived
 signature does not stop being correctly timestamped when the TSA's
-cert expires.</li>
+cert expires. Legacy PKCS#9 countersignatures (<code>1.2.840.113549.1.9.6</code>)
+are also accepted: their signed <code>messageDigest</code> must hash the outer
+signer signature, and their authenticated <code>signingTime</code> supplies the
+validation clock. The TSA certificate is located in the enclosing
+SignedData and must chain to an existing trusted root and have the
+timestamping-only extended key usage. A legacy <code>contentType</code> may be
+absent, as specified by CMS, or <code>pkcs7-data</code>, as emitted by
+Authenticode TSAs; other values are rejected. SHA-1
+countersignatures are not accepted. When an RFC 3161 token is
+present it must verify; there is no fallback to a legacy one.</li>
 <li>Walk the X.509 chain from the signer cert through the
 intermediates carried in the SignedData's <code>certificates</code> SET to
 one of the 15 embedded trust roots (Microsoft Identity
@@ -375,7 +384,12 @@ Signing R45, USERTrust RSA / ECC, Entrust Root G2 / EC1). The
 TSA's <code>genTime</code> is used as the validity clock so signatures
 remain trustworthy past the signer cert's <code>notAfter</code>. The wall
 clock plays no part in certificate validity anywhere in this
-path, including the construction of the trust root set itself.</li>
+path, including the construction of the trust root set itself.
+The signer certificate must carry the code-signing extended key
+usage. In both this chain and the TSA chain, every issuer must be
+a certificate authority (<code>basicConstraints</code> with <code>cA</code> set, and
+<code>keyCertSign</code> when <code>keyUsage</code> is present) and must respect its
+path length constraint.</li>
 </ol>
 <p>Authenticode is fail-closed when a PE inside the asset carries a
 signature that doesn't verify, and fail-open when no PE carries any
@@ -414,7 +428,7 @@ declared SHA256 matches the file).</li>
 minisign key (artifact + trusted-comment signatures).</li>
 <li><code>&quot;authenticode&quot;</code> — Authenticode signature on the downloaded PE (or on
 a PE inside the downloaded <code>.zip</code>) verified against an embedded MS /
-commercial CA trust root, with a valid RFC 3161 timestamp.</li>
+commercial CA trust root, with a valid RFC 3161 or legacy PKCS#9 timestamp.</li>
 <li><code>&quot;checksum&quot;</code> — checksum sidecar verified.</li>
 <li><code>&quot;github-digest&quot;</code> — the asset's GitHub-published SHA-256 <code>digest</code> field
 matched the download (no extra request; integrity, not provenance).</li>
