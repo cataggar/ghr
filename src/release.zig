@@ -608,7 +608,7 @@ pub fn hostOsKeywords() []const []const u8 {
 pub fn hostArchKeywords() []const []const u8 {
     return switch (builtin.target.cpu.arch) {
         .x86_64 => &.{ "x86_64", "x64", "amd64" },
-        .aarch64 => &.{ "aarch64", "arm64" },
+        .aarch64 => &.{ "aarch64", "arm64", "aarch_64" },
         .x86 => &.{ "x86", "i686", "i386" },
         .riscv64 => &.{ "riscv64gc", "riscv64" },
         else => &.{},
@@ -1180,19 +1180,21 @@ fn startsWithVersion(text: []const u8) bool {
     return i == text.len or !std.ascii.isAlphabetic(text[i]);
 }
 
+/// `asset_name` without its archive, `.exe`, `.deb`, or wasm suffix.
+fn assetStem(asset_name: []const u8) []const u8 {
+    if (wasmBundleStem(asset_name)) |stem| return stem;
+    for ([_][]const u8{ ".exe", ".deb" }) |suffix| {
+        if (std.ascii.endsWithIgnoreCase(asset_name, suffix)) return asset_name[0 .. asset_name.len - suffix.len];
+    }
+    return asset_name;
+}
+
 /// The tool an asset contains: its name without the archive, `.exe`, or wasm
 /// suffix, cut before the first platform or version token. For example
 /// `wazigl-aarch64-macos-1.0.0-beta.1.tar.zst` -> `wazigl`, `wazig.tar.zst` ->
 /// `wazig`, and `petstore-test.wasm` -> `petstore-test`.
 pub fn assetToolName(asset_name: []const u8) []const u8 {
-    const stem = stem: {
-        if (wasmBundleStem(asset_name)) |stem| break :stem stem;
-        for ([_][]const u8{ ".exe", ".deb" }) |suffix| {
-            if (std.ascii.endsWithIgnoreCase(asset_name, suffix))
-                break :stem asset_name[0 .. asset_name.len - suffix.len];
-        }
-        break :stem asset_name;
-    };
+    const stem = assetStem(asset_name);
     for (stem, 0..) |c, i| {
         if (i == 0) continue;
         const rest = stem[i + 1 ..];
@@ -1298,7 +1300,7 @@ const arch_tokens = [_][]const u8{
     "mips64el",  "mips64",    "mipsel",
     "mips",      "loongarch", "loong64",
     "sparc64",   "sparcv9",   "sparc",
-    "m68k",
+    "m68k",      "aarch_64",  "ppcle_64",
 };
 
 /// Returns true if the asset name targets a CPU architecture that is
@@ -1448,6 +1450,30 @@ fn libcBonus(name: []const u8, libc: ?Libc) i32 {
     };
 }
 
+const names_64_bit = [_][]const u8{ "64bit", "64-bit", "win64", "linux64", "macos64", "osx64" };
+const names_32_bit = [_][]const u8{ "32bit", "32-bit", "win32", "linux32" };
+
+fn containsAnyBounded(name: []const u8, words: []const []const u8) bool {
+    for (words) |word| if (containsIgnoreCaseBounded(name, word)) return true;
+    return false;
+}
+
+fn namesHost(plat_keywords: []const []const u8, keyword: []const u8) bool {
+    for (plat_keywords) |k| if (std.ascii.eqlIgnoreCase(k, keyword)) return true;
+    return false;
+}
+
+/// On x86 hosts, rank names such as `Linux-64bit` and `win32` that give only a
+/// word size. `win32` can also mean any Windows, so it stays selectable.
+fn wordSizeBonus(name: []const u8, plat: PlatformKeywords) i32 {
+    const prefers_64 = namesHost(plat.arch, "x86_64");
+    if (!prefers_64 and !namesHost(plat.arch, "i386")) return 0;
+    if (containsAnyBounded(name, plat.arch)) return 0;
+    if (containsAnyBounded(name, &names_64_bit)) return if (prefers_64) 2 else -2;
+    if (containsAnyBounded(name, &names_32_bit)) return if (prefers_64) -2 else 2;
+    return 0;
+}
+
 /// Tie-break: prefer shorter, then lexicographically smaller. Returns true
 /// if `a` should beat `b`.
 fn tieBreakPrefers(a: []const u8, b: []const u8) bool {
@@ -1472,6 +1498,7 @@ fn scoreAsset(name: []const u8, plat: PlatformKeywords) i32 {
     score -= @as(i32, @intCast(nonPrimaryPenalty(name)));
     score += linuxPortabilityBonus(name, plat);
     score += libcBonus(name, plat.libc);
+    score += wordSizeBonus(name, plat);
     score += archiveFormatBonus(name);
     // wasm modules are platform-independent; give them a positive score so a
     // release that ships only a `.wasm` (plus sidecars) selects it, and prefer
@@ -3224,15 +3251,24 @@ pub const NamedAsset = union(enum) {
 
 /// Resolve the `file` of an `owner/repo/file` source for this host. One asset
 /// matching by name wins, exactly as `findAssetByName`. When several match and
-/// `name` is a tool name (see `assetToolName`), choose among that tool's assets
-/// the way a bare `owner/repo` source chooses among all of them.
+/// `name` is a tool name (see `assetToolName`), select that tool's wasm module
+/// or its build for the host. Anything uncertain stays ambiguous.
 pub fn selectAssetByName(
     allocator: std.mem.Allocator,
     io: Io,
     assets: []const Asset,
     name: []const u8,
 ) !NamedAsset {
-    return selectAssetByNameForKeywords(allocator, assets, name, hostPlatform(io, assets));
+    var plat = hostPlatform(io, assets);
+    if (builtin.target.os.tag == .linux and plat.libc == null) {
+        // A glibc build must not be selected on a musl host, even when the
+        // release has no other libc to choose between.
+        for (assets) |a| if (classifyAssetLibc(a.name) == .gnu) {
+            plat.libc = detectHostLibcCached(io);
+            break;
+        };
+    }
+    return selectAssetByNameForKeywords(allocator, assets, name, plat);
 }
 
 fn selectAssetByNameForKeywords(
@@ -3249,17 +3285,6 @@ fn selectAssetByNameForKeywords(
     var free_matches = true;
     defer if (free_matches) allocator.free(matches);
 
-    var builds: std.ArrayListUnmanaged(Asset) = .empty;
-    defer builds.deinit(allocator);
-    for (matches) |a| {
-        if (isInstallableAsset(a.name) and std.ascii.eqlIgnoreCase(assetToolName(a.name), name))
-            try builds.append(allocator, a);
-    }
-    if (builds.items.len == 0) {
-        free_matches = false;
-        return .{ .ambiguous = matches };
-    }
-
     const all_modules = try wasmModulesWithManifest(allocator, assets);
     defer allocator.free(all_modules);
     var modules: std.ArrayListUnmanaged(Asset) = .empty;
@@ -3271,11 +3296,111 @@ fn selectAssetByNameForKeywords(
     if (modules.items.len == 1) return .{ .tool = modules.items[0] };
     if (modules.items.len > 1) return .{ .ambiguous = try modules.toOwnedSlice(allocator) };
 
-    if (findBestAssetForKeywords(builds.items, plat)) |best| {
-        return .{ .tool = best };
-    } else |_| {
-        return .{ .no_platform_build = try builds.toOwnedSlice(allocator) };
+    const platform_specific = for (matches) |a| {
+        const tool = assetToolName(a.name);
+        if (std.ascii.eqlIgnoreCase(tool, name) and namesPlatform(a.name[tool.len..])) break true;
+    } else false;
+
+    var builds: std.ArrayListUnmanaged(Asset) = .empty;
+    defer builds.deinit(allocator);
+    var best: ?Asset = null;
+    var best_score: i32 = 0;
+    var version: ?[]const u8 = null;
+    var several_versions = false;
+    var unsupported_build = false;
+    for (matches) |a| {
+        const tool = assetToolName(a.name);
+        if (!std.ascii.eqlIgnoreCase(tool, name)) continue;
+        // Judge only what follows the tool's name, which may itself contain a
+        // platform word, as `wasi-sdk` does.
+        const description = a.name[tool.len..];
+        // Beside builds that name platforms, one that names none is usually
+        // source code, as in `restic-0.20.0.tar.gz`.
+        const fits = (namesPlatform(description) or !platform_specific) and toolBuildFits(description, plat);
+        if (!isToolBuild(a.name)) {
+            unsupported_build = unsupported_build or fits;
+            continue;
+        }
+        try builds.append(allocator, a);
+        if (!fits) continue;
+
+        if (describedVersion(assetStem(a.name)[tool.len..])) |described| {
+            if (version) |seen| {
+                several_versions = several_versions or !std.mem.eql(u8, seen, described);
+            } else version = described;
+        }
+        const score = scoreAsset(description, plat);
+        if (best == null or score > best_score or
+            (score == best_score and tieBreakPrefers(a.name, best.?.name)))
+        {
+            best = a;
+            best_score = score;
+        }
     }
+    if (!several_versions) {
+        if (best) |a| return .{ .tool = a };
+        if (builds.items.len > 0 and !unsupported_build)
+            return .{ .no_platform_build = try builds.toOwnedSlice(allocator) };
+    }
+    free_matches = false;
+    return .{ .ambiguous = matches };
+}
+
+/// True when `name` is an archive or executable that ghr can install, rather
+/// than metadata about one (`.jsonl`) or a format it cannot extract (`.bz2`).
+fn isToolBuild(name: []const u8) bool {
+    if (!isInstallableAsset(name)) return false;
+    if (archive.detectFormat(name) != .unknown or isWasmAssetName(name)) return true;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return true;
+    const extension = name[dot + 1 ..];
+    if (extension.len == 0 or !std.ascii.isAlphabetic(extension[0])) return true;
+    return std.ascii.eqlIgnoreCase(extension, "exe") or
+        std.ascii.eqlIgnoreCase(extension, "appimage") or
+        startsWithPlatformToken(extension);
+}
+
+/// True when a build described by `description`, the asset name after the
+/// tool's name, runs on the platform as far as the description says. Stricter
+/// than the scoring for bare sources, where one asset must be the default.
+fn toolBuildFits(description: []const u8, plat: PlatformKeywords) bool {
+    if (isWrongPlatform(description, plat.os) or isForeignArch(description, plat.arch)) return false;
+    const names_arch = containsAnyBounded(description, plat.arch);
+    if (!names_arch and !namesHost(plat.arch, "x86_64")) {
+        // A word size without an architecture means x86.
+        if (containsAnyBounded(description, &names_64_bit)) return false;
+        if (!namesHost(plat.arch, "i386") and containsAnyBounded(description, &names_32_bit)) return false;
+    }
+    if (plat.libc == .musl and classifyAssetLibc(description) == .gnu) return false;
+    if (std.ascii.endsWithIgnoreCase(description, ".exe") and !namesHost(plat.os, "windows")) return false;
+    for (linux_extensions) |extension| {
+        if (std.ascii.endsWithIgnoreCase(description, extension) and !namesHost(plat.os, "linux")) return false;
+    }
+    return namesPlatform(description) or nonPrimaryPenalty(description) < 5;
+}
+
+const linux_extensions = [_][]const u8{ ".deb", ".appimage" };
+
+/// True when `description` names some operating system, architecture, or libc.
+fn namesPlatform(description: []const u8) bool {
+    if (std.ascii.endsWithIgnoreCase(description, ".exe")) return true;
+    for (linux_extensions) |extension| if (std.ascii.endsWithIgnoreCase(description, extension)) return true;
+    for (description, 0..) |c, i| {
+        if ((c == '-' or c == '_' or c == '.') and startsWithPlatformToken(description[i + 1 ..])) return true;
+    }
+    return false;
+}
+
+/// The first version in `description`, such as `3.15.3+20261215` in
+/// `-3.15.3+20261215-aarch64-apple-darwin`.
+fn describedVersion(description: []const u8) ?[]const u8 {
+    for (description, 0..) |c, i| {
+        if (c != '-' and c != '_') continue;
+        const rest = description[i + 1 ..];
+        if (!startsWithVersion(rest)) continue;
+        const end = std.mem.indexOfAny(u8, rest, "-_") orelse rest.len;
+        return rest[0..end];
+    }
+    return null;
 }
 
 /// Explain why `selected` did not yield an asset.
@@ -5173,7 +5298,7 @@ const wazig_assets = [_]Asset{
 };
 
 const t_linux_x64: PlatformKeywords = .{ .os = &.{"linux"}, .arch = &.{ "x86_64", "x64", "amd64" }, .libc = .gnu };
-const t_linux_arm64: PlatformKeywords = .{ .os = &.{"linux"}, .arch = &.{ "aarch64", "arm64" }, .libc = .gnu };
+const t_linux_arm64: PlatformKeywords = .{ .os = &.{"linux"}, .arch = &.{ "aarch64", "arm64", "aarch_64" }, .libc = .gnu };
 const t_macos_arm64: PlatformKeywords = .{ .os = &.{ "macos", "darwin", "osx" }, .arch = &.{ "aarch64", "arm64" } };
 const t_windows_x64: PlatformKeywords = .{ .os = &.{ "windows", "win" }, .arch = &.{ "x86_64", "x64", "amd64" } };
 const t_windows_arm64: PlatformKeywords = .{ .os = &.{ "windows", "win" }, .arch = &.{ "aarch64", "arm64" } };
@@ -5264,6 +5389,79 @@ test "selectAssetByName applies the host libc and skips variants with other tool
     var musl = t_linux_x64;
     musl.libc = .musl;
     try std.testing.expectEqualStrings("bun-linux-x64-musl.zip", (try tSelectTool(&assets, "bun", musl)).?);
+}
+
+test "selectAssetByName selects only builds that suit the host" {
+    const t_linux_musl: PlatformKeywords = .{ .os = t_linux_x64.os, .arch = t_linux_x64.arch, .libc = .musl };
+    const Expected = union(enum) { tool: []const u8, no_platform_build, ambiguous };
+    const cases = [_]struct { name: []const u8, plat: PlatformKeywords, assets: []const []const u8, expected: Expected }{
+        // Release metadata is not a build.
+        .{ .name = "llvm", .plat = t_macos_arm64, .assets = &.{
+            "LLVM-23.1.8-Linux-X64.tar.xz", "LLVM-23.1.8-win64.exe", "LLVM-23.1.8-woa64.msi.jsonl",
+        }, .expected = .no_platform_build },
+        // Formats that cannot be extracted.
+        .{ .name = "restic", .plat = t_macos_arm64, .assets = &.{
+            "restic-0.20.0.tar.gz",          "restic_0.20.0_darwin_arm64.bz2",
+            "restic_0.20.0_linux_amd64.bz2", "restic_0.20.0_windows_amd64.zip",
+        }, .expected = .ambiguous },
+        // A glibc build on a musl host.
+        .{ .name = "deno", .plat = t_linux_musl, .assets = &.{
+            "deno-x86_64-unknown-linux-gnu.zip", "deno-aarch64-apple-darwin.zip",
+        }, .expected = .no_platform_build },
+        .{ .name = "deno", .plat = t_linux_x64, .assets = &.{
+            "deno-x86_64-unknown-linux-gnu.zip", "deno-aarch64-apple-darwin.zip",
+        }, .expected = .{ .tool = "deno-x86_64-unknown-linux-gnu.zip" } },
+        // Several versions in one release.
+        .{ .name = "cpython", .plat = t_macos_arm64, .assets = &.{
+            "cpython-3.14.9+20261215-aarch64-apple-darwin-install_only.tar.gz",
+            "cpython-3.15.3+20261215-aarch64-apple-darwin-install_only.tar.gz",
+        }, .expected = .ambiguous },
+        // Word sizes instead of architectures.
+        .{ .name = "trivy", .plat = t_linux_x64, .assets = &.{
+            "trivy_0.77.0_Linux-32bit.tar.gz", "trivy_0.77.0_Linux-64bit.tar.gz", "trivy_0.77.0_Linux-ARM64.tar.gz",
+        }, .expected = .{ .tool = "trivy_0.77.0_Linux-64bit.tar.gz" } },
+        .{ .name = "trivy", .plat = t_linux_arm64, .assets = &.{
+            "trivy_0.77.0_Linux-32bit.deb", "trivy_0.77.0_Linux-64bit.tar.gz", "trivy_0.77.0_macOS-ARM64.tar.gz",
+        }, .expected = .no_platform_build },
+        .{ .name = "protoc", .plat = t_windows_x64, .assets = &.{
+            "protoc-37.1-win32.zip", "protoc-37.1-win64.zip", "protoc-37.1-linux-x86_64.zip",
+        }, .expected = .{ .tool = "protoc-37.1-win64.zip" } },
+        .{ .name = "protoc", .plat = t_linux_arm64, .assets = &.{
+            "protoc-37.1-linux-ppcle_64.zip", "protoc-37.1-linux-x86_64.zip", "protoc-37.1-osx-aarch_64.zip",
+        }, .expected = .no_platform_build },
+        .{ .name = "esbuild", .plat = t_windows_x64, .assets = &.{
+            "esbuild-win32-ia32.zip", "esbuild-win32-x64.zip", "esbuild-win32-arm64.zip",
+        }, .expected = .{ .tool = "esbuild-win32-x64.zip" } },
+        // A platform word in the tool's own name.
+        .{ .name = "wasi-sdk", .plat = t_macos_arm64, .assets = &.{
+            "wasi-sdk-35.0-arm64-macos.tar.gz", "wasi-sdk-35.0-x86_64-linux.tar.gz",
+        }, .expected = .{ .tool = "wasi-sdk-35.0-arm64-macos.tar.gz" } },
+        // One archive for every platform.
+        .{ .name = "foo", .plat = t_macos_arm64, .assets = &.{
+            "foo-1.0.tar.gz", "foo-1.0.zip", "foo-1.0-src.zip",
+        }, .expected = .{ .tool = "foo-1.0.zip" } },
+        // Files that belong to another platform, and source archives.
+        .{ .name = "foo", .plat = t_macos_arm64, .assets = &.{
+            "foo-1.0.exe", "foo_1.0_all.deb", "foo-1.0-src.tar.gz", "foo-1.0-linux-x64.zip",
+        }, .expected = .no_platform_build },
+    };
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        const assets = try a.alloc(Asset, case.assets.len);
+        defer a.free(assets);
+        for (case.assets, assets) |name, *asset| asset.* = .{ .name = name, .browser_download_url = "u" };
+        const selected = try selectAssetByNameForKeywords(a, assets, case.name, case.plat);
+        defer selected.deinit(a);
+        errdefer std.debug.print("selecting {s} gave {t}\n", .{ case.name, selected });
+        switch (case.expected) {
+            .tool => |want| {
+                try std.testing.expect(selected == .tool);
+                try std.testing.expectEqualStrings(want, selected.tool.name);
+            },
+            .no_platform_build => try std.testing.expect(selected == .no_platform_build),
+            .ambiguous => try std.testing.expect(selected == .ambiguous),
+        }
+    }
 }
 
 test "bare sources default to the wasm module named after the repository" {
