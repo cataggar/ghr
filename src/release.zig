@@ -1154,20 +1154,28 @@ const platform_name_tokens = [_][]const u8{
     "arm",        "riscv64gc", "32bit",     "64bit",   "universal",
     "noarch",     "unknown",   "pc",        "apple",   "gnu",
     "gnueabi",    "gnueabihf", "glibc",     "musl",    "musleabi",
-    "musleabihf", "manylinux", "musllinux", "msvc",
+    "musleabihf", "manylinux", "musllinux", "msvc",    "dragonfly",
+    "plan9",      "aix",       "sunos",     "haiku",
 };
 
-/// True when `text` starts with a platform token that is not the beginning of a
-/// longer word. Digits may follow, as in `linux64` or `macos14`.
-fn startsWithPlatformToken(text: []const u8) bool {
+/// The length of the platform token that `text` starts with, or null. The token
+/// must not be the beginning of a longer word, but digits may follow it, as in
+/// `linux64` or `macos14`.
+fn platformTokenLen(text: []const u8) ?usize {
+    var longest: ?usize = null;
     for ([_][]const []const u8{ &arch_tokens, &platform_name_tokens }) |tokens| {
         for (tokens) |token| {
             if (text.len < token.len) continue;
             if (!std.ascii.eqlIgnoreCase(text[0..token.len], token)) continue;
-            if (text.len == token.len or !std.ascii.isAlphabetic(text[token.len])) return true;
+            if (text.len > token.len and std.ascii.isAlphabetic(text[token.len])) continue;
+            longest = @max(longest orelse 0, token.len);
         }
     }
-    return false;
+    return longest;
+}
+
+fn startsWithPlatformToken(text: []const u8) bool {
+    return platformTokenLen(text) != null;
 }
 
 /// True when `text` starts with a version such as `1.2.3`, `v2`, or `20260101`.
@@ -1366,6 +1374,8 @@ pub fn hasHostArch(name: []const u8, plat_arch: []const []const u8) bool {
     return false;
 }
 
+const glibc_distros = [_][]const u8{ "ubuntu", "debian", "fedora", "centos", "rhel", "suse" };
+
 /// On Linux hosts, prefer portable glibc/musl triples over distro-tagged
 /// variants without rewarding an explicit opposite-libc triple.
 fn linuxPortabilityBonus(name: []const u8, plat: PlatformKeywords) i32 {
@@ -1404,15 +1414,7 @@ fn linuxPortabilityBonus(name: []const u8, plat: PlatformKeywords) i32 {
             }
         }
     }
-    const distros = [_][]const u8{
-        "ubuntu", "debian", "alpine", "fedora", "centos", "rhel", "suse",
-    };
-    for (distros) |t| {
-        if (containsIgnoreCaseBounded(name, t)) {
-            s -= 1;
-            break;
-        }
-    }
+    if (containsAnyBounded(name, &glibc_distros) or containsIgnoreCaseBounded(name, "alpine")) s -= 1;
     return s;
 }
 
@@ -1450,7 +1452,7 @@ fn libcBonus(name: []const u8, libc: ?Libc) i32 {
     };
 }
 
-const names_64_bit = [_][]const u8{ "64bit", "64-bit", "win64", "linux64", "macos64", "osx64" };
+const names_64_bit = [_][]const u8{ "64bit", "64-bit", "win64", "linux64", "macos64", "osx64", "gnu64" };
 const names_32_bit = [_][]const u8{ "32bit", "32-bit", "win32", "linux32" };
 
 fn containsAnyBounded(name: []const u8, words: []const []const u8) bool {
@@ -1470,7 +1472,7 @@ fn wordSizeBonus(name: []const u8, plat: PlatformKeywords) i32 {
     if (!prefers_64 and !namesHost(plat.arch, "i386")) return 0;
     if (containsAnyBounded(name, plat.arch)) return 0;
     if (containsAnyBounded(name, &names_64_bit)) return if (prefers_64) 2 else -2;
-    if (containsAnyBounded(name, &names_32_bit)) return if (prefers_64) -2 else 2;
+    if (containsAnyBounded(name, &names_32_bit) or hasWord(name, &.{"386"})) return if (prefers_64) -2 else 2;
     return 0;
 }
 
@@ -3259,16 +3261,11 @@ pub fn selectAssetByName(
     assets: []const Asset,
     name: []const u8,
 ) !NamedAsset {
-    var plat = hostPlatform(io, assets);
-    if (builtin.target.os.tag == .linux and plat.libc == null) {
-        // A glibc build must not be selected on a musl host, even when the
-        // release has no other libc to choose between.
-        for (assets) |a| if (classifyAssetLibc(a.name) == .gnu) {
-            plat.libc = detectHostLibcCached(io);
-            break;
-        };
-    }
-    return selectAssetByNameForKeywords(allocator, assets, name, plat);
+    return selectAssetByNameForKeywords(allocator, assets, name, .{
+        .os = hostOsKeywords(),
+        .arch = hostArchKeywords(),
+        .libc = detectHostLibcCached(io),
+    });
 }
 
 fn selectAssetByNameForKeywords(
@@ -3326,10 +3323,13 @@ fn selectAssetByNameForKeywords(
 
         if (describedVersion(assetStem(a.name)[tool.len..])) |described| {
             if (version) |seen| {
-                several_versions = several_versions or !std.mem.eql(u8, seen, described);
+                several_versions = several_versions or !sameVersion(seen, described);
             } else version = described;
         }
-        const score = scoreAsset(description, plat);
+        var score = scoreAsset(description, plat);
+        // On musl, a build made for it beats one that does not say. Names such
+        // as `wasmtime-v52.0.0-x86_64-musl.tar.xz` may leave out the OS.
+        if (plat.libc == .musl and classifyAssetLibc(description) == .musl) score += 100;
         if (best == null or score > best_score or
             (score == best_score and tieBreakPrefers(a.name, best.?.name)))
         {
@@ -3364,26 +3364,62 @@ fn isToolBuild(name: []const u8) bool {
 /// than the scoring for bare sources, where one asset must be the default.
 fn toolBuildFits(description: []const u8, plat: PlatformKeywords) bool {
     if (isWrongPlatform(description, plat.os) or isForeignArch(description, plat.arch)) return false;
-    const names_arch = containsAnyBounded(description, plat.arch);
-    if (!names_arch and !namesHost(plat.arch, "x86_64")) {
-        // A word size without an architecture means x86.
-        if (containsAnyBounded(description, &names_64_bit)) return false;
-        if (!namesHost(plat.arch, "i386") and containsAnyBounded(description, &names_32_bit)) return false;
-    }
-    if (plat.libc == .musl and classifyAssetLibc(description) == .gnu) return false;
+    if (hasWord(description, &.{ "dragonfly", "plan9", "aix", "sunos", "haiku" })) return false;
+
+    const for_linux = containsAnyBounded(description, &glibc_distros) or
+        containsAnyBounded(description, &.{ "alpine", "manylinux", "musllinux" }) or
+        endsWithAny(description, &linux_extensions);
+    if (for_linux and !namesHost(plat.os, "linux")) return false;
     if (std.ascii.endsWithIgnoreCase(description, ".exe") and !namesHost(plat.os, "windows")) return false;
-    for (linux_extensions) |extension| {
-        if (std.ascii.endsWithIgnoreCase(description, extension) and !namesHost(plat.os, "linux")) return false;
+
+    const names_arch = containsAnyBounded(description, plat.arch) or
+        hasWord(description, &.{ "all", "noarch", "universal", "universal2" });
+    if (!names_arch) {
+        if (hasWord(description, &.{"arm"})) return false;
+        // Without an architecture, a word size means x86, and so does a system
+        // other than macOS, where one build can serve every Mac.
+        const x86_64 = namesHost(plat.arch, "x86_64");
+        const x86 = namesHost(plat.arch, "i386");
+        const says_64_bit = containsAnyBounded(description, &names_64_bit);
+        const says_32_bit = containsAnyBounded(description, &names_32_bit) or hasWord(description, &.{"386"});
+        if (says_64_bit and !x86_64) return false;
+        if (says_32_bit and !x86_64 and !x86) return false;
+        if (namesPlatform(description) and !x86_64 and !x86 and !namesHost(plat.os, "macos")) return false;
     }
+
+    if (plat.libc == .musl) switch (classifyAssetLibc(description)) {
+        .gnu => return false,
+        .none => if (containsAnyBounded(description, &glibc_distros) or
+            std.ascii.endsWithIgnoreCase(description, ".deb")) return false,
+        .musl, .ambiguous => {},
+    };
     return namesPlatform(description) or nonPrimaryPenalty(description) < 5;
+}
+
+fn endsWithAny(name: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |suffix| if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
+    return false;
+}
+
+/// True when one of `words` stands alone after a separator in `description`.
+fn hasWord(description: []const u8, words: []const []const u8) bool {
+    for (description, 0..) |c, i| {
+        if (std.mem.indexOfScalar(u8, "-_.", c) == null) continue;
+        const rest = description[i + 1 ..];
+        for (words) |word| {
+            if (!std.ascii.startsWithIgnoreCase(rest, word)) continue;
+            if (rest.len == word.len or !std.ascii.isAlphanumeric(rest[word.len])) return true;
+        }
+    }
+    return false;
 }
 
 const linux_extensions = [_][]const u8{ ".deb", ".appimage" };
 
 /// True when `description` names some operating system, architecture, or libc.
 fn namesPlatform(description: []const u8) bool {
-    if (std.ascii.endsWithIgnoreCase(description, ".exe")) return true;
-    for (linux_extensions) |extension| if (std.ascii.endsWithIgnoreCase(description, extension)) return true;
+    if (std.ascii.endsWithIgnoreCase(description, ".exe") or endsWithAny(description, &linux_extensions)) return true;
+    if (containsAnyBounded(description, &glibc_distros) or containsIgnoreCaseBounded(description, "alpine")) return true;
     for (description, 0..) |c, i| {
         if ((c == '-' or c == '_' or c == '.') and startsWithPlatformToken(description[i + 1 ..])) return true;
     }
@@ -3393,14 +3429,42 @@ fn namesPlatform(description: []const u8) bool {
 /// The first version in `description`, such as `3.15.3+20261215` in
 /// `-3.15.3+20261215-aarch64-apple-darwin`.
 fn describedVersion(description: []const u8) ?[]const u8 {
-    for (description, 0..) |c, i| {
-        if (c != '-' and c != '_') continue;
+    var after_platform = false;
+    var i: usize = 0;
+    while (i < description.len) : (i += 1) {
+        if (std.mem.indexOfScalar(u8, "-_.", description[i]) == null) continue;
         const rest = description[i + 1 ..];
-        if (!startsWithVersion(rest)) continue;
-        const end = std.mem.indexOfAny(u8, rest, "-_") orelse rest.len;
-        return rest[0..end];
+        if (platformTokenLen(rest)) |len| {
+            // Step over `x86_64`, whose `64` is not a version.
+            i += len;
+            after_platform = true;
+            continue;
+        }
+        if (description[i] == '.' or !startsWithVersion(rest)) continue;
+        const version = for (rest, 0..) |c, end| switch (c) {
+            '-', '_' => break rest[0..end],
+            '.' => if (platformTokenLen(rest[end + 1 ..]) != null) break rest[0..end],
+            else => {},
+        } else rest;
+        // A lone number after a platform belongs to it: `gnu-2-17`, `macos-14`.
+        if (after_platform and std.mem.indexOfScalar(u8, version, '.') == null) continue;
+        return version;
     }
     return null;
+}
+
+/// Compare versions by component, so that `v25.07.1` equals `25.7.1`.
+fn sameVersion(a: []const u8, b: []const u8) bool {
+    var a_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, a, "vV"), ".+");
+    var b_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, b, "vV"), ".+");
+    while (true) {
+        const a_part = a_parts.next() orelse return b_parts.next() == null;
+        const b_part = b_parts.next() orelse return false;
+        if (std.mem.eql(u8, a_part, b_part)) continue;
+        const a_number = std.fmt.parseInt(u64, a_part, 10) catch return false;
+        const b_number = std.fmt.parseInt(u64, b_part, 10) catch return false;
+        if (a_number != b_number) return false;
+    }
 }
 
 /// Explain why `selected` did not yield an asset.
@@ -5411,6 +5475,58 @@ test "selectAssetByName selects only builds that suit the host" {
         .{ .name = "deno", .plat = t_linux_x64, .assets = &.{
             "deno-x86_64-unknown-linux-gnu.zip", "deno-aarch64-apple-darwin.zip",
         }, .expected = .{ .tool = "deno-x86_64-unknown-linux-gnu.zip" } },
+        // A musl build that names no OS, beside a glibc build that says nothing.
+        .{ .name = "wasmtime", .plat = t_linux_musl, .assets = &.{
+            "wasmtime-v52.0.0-x86_64-linux.tar.xz", "wasmtime-v52.0.0-x86_64-musl.tar.xz",
+        }, .expected = .{ .tool = "wasmtime-v52.0.0-x86_64-musl.tar.xz" } },
+        .{ .name = "wasmtime", .plat = t_linux_x64, .assets = &.{
+            "wasmtime-v52.0.0-x86_64-linux.tar.xz", "wasmtime-v52.0.0-x86_64-musl.tar.xz",
+        }, .expected = .{ .tool = "wasmtime-v52.0.0-x86_64-linux.tar.xz" } },
+        // Debian packages use glibc. Other unmarked builds are often static.
+        .{ .name = "vivid", .plat = t_linux_musl, .assets = &.{
+            "vivid_0.11.1_amd64.deb", "vivid-v0.11.1-x86_64-apple-darwin.tar.gz",
+        }, .expected = .no_platform_build },
+        .{ .name = "wazigc", .plat = t_linux_musl, .assets = &.{
+            "wazigc-x86_64-linux-1.0.0-beta.1.tar.zst", "wazigc-aarch64-linux-1.0.0-beta.1.tar.zst",
+        }, .expected = .{ .tool = "wazigc-x86_64-linux-1.0.0-beta.1.tar.zst" } },
+        // One version written in several ways.
+        .{ .name = "bat", .plat = t_linux_x64, .assets = &.{
+            "bat-v0.27.0-x86_64-unknown-linux-gnu.tar.gz", "bat_0.27.0_amd64.deb", "bat-musl_0.27.0_amd64.deb",
+        }, .expected = .{ .tool = "bat-v0.27.0-x86_64-unknown-linux-gnu.tar.gz" } },
+        .{ .name = "helix", .plat = t_linux_x64, .assets = &.{
+            "helix-25.07.1-x86_64-linux.tar.xz", "helix_25.7.1-1_amd64.deb",
+        }, .expected = .{ .tool = "helix-25.07.1-x86_64-linux.tar.xz" } },
+        .{ .name = "sops", .plat = t_macos_arm64, .assets = &.{
+            "sops-v3.13.3.darwin", "sops-v3.13.3.darwin.arm64", "sops-v3.13.3.linux.arm64",
+        }, .expected = .{ .tool = "sops-v3.13.3.darwin.arm64" } },
+        .{ .name = "goreleaser", .plat = t_linux_x64, .assets = &.{
+            "goreleaser_Linux_x86_64.tar.gz", "goreleaser_2.14.0_amd64.deb",
+        }, .expected = .{ .tool = "goreleaser_Linux_x86_64.tar.gz" } },
+        .{ .name = "bottom", .plat = t_linux_x64, .assets = &.{
+            "bottom_x86_64-unknown-linux-gnu-2-17.tar.gz", "bottom_x86_64-unknown-linux-gnu.tar.gz", "bottom_0.15.0-1_amd64.deb",
+        }, .expected = .{ .tool = "bottom_x86_64-unknown-linux-gnu.tar.gz" } },
+        .{ .name = "prometheus", .plat = t_linux_x64, .assets = &.{
+            "prometheus-3.17.0.dragonfly-amd64.tar.gz", "prometheus-3.17.0.linux-amd64.tar.gz",
+        }, .expected = .{ .tool = "prometheus-3.17.0.linux-amd64.tar.gz" } },
+        // Linux distributions, other systems, and x86 that is not spelled out.
+        .{ .name = "plugin", .plat = t_macos_arm64, .assets = &.{
+            "plugin-0.19.0-ubuntu20.04_aarch64.tar.gz", "plugin-0.19.0-manylinux_2_28_aarch64.tar.gz", "plugin-0.19.0-dragonfly-arm64.tar.gz",
+        }, .expected = .no_platform_build },
+        .{ .name = "plugin", .plat = t_linux_musl, .assets = &.{
+            "plugin-0.19.0-ubuntu20.04_x86_64.tar.gz", "plugin-0.19.0-darwin_x86_64.tar.gz",
+        }, .expected = .no_platform_build },
+        .{ .name = "shfmt", .plat = t_windows_arm64, .assets = &.{
+            "shfmt_v3.15.0_windows_386.exe", "shfmt_v3.15.0_windows_amd64.exe",
+        }, .expected = .no_platform_build },
+        .{ .name = "shfmt", .plat = t_windows_x64, .assets = &.{
+            "shfmt_v3.15.0_windows_386.exe", "shfmt_v3.15.0_windows_amd64.exe",
+        }, .expected = .{ .tool = "shfmt_v3.15.0_windows_amd64.exe" } },
+        .{ .name = "clangd", .plat = t_linux_arm64, .assets = &.{
+            "clangd-linux-23.1.0.zip", "clangd-mac-23.1.0.zip",
+        }, .expected = .no_platform_build },
+        .{ .name = "clangd", .plat = t_macos_arm64, .assets = &.{
+            "clangd-linux-23.1.0.zip", "clangd-mac-23.1.0.zip",
+        }, .expected = .{ .tool = "clangd-mac-23.1.0.zip" } },
         // Several versions in one release.
         .{ .name = "cpython", .plat = t_macos_arm64, .assets = &.{
             "cpython-3.14.9+20261215-aarch64-apple-darwin-install_only.tar.gz",

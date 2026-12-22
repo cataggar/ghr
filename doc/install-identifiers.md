@@ -334,9 +334,11 @@ first platform or version token: `wazigl-aarch64-macos-1.0.0.tar.zst` is
 Selectors resolve in this order: exact asset name, unique case-insensitive
 substring, then tool name. Among a tool's assets, ghr selects the wasm module
 with a manifest, else the build for the host. It selects a build only when the
-name shows that it suits the host: never a glibc build on a musl host, and never
-one of several versions. A tool without a build for the host is an error that
-lists the builds it has, and any other doubt is reported as ambiguous.
+name shows that it suits the host, and never chooses between versions. On a musl
+host it rejects builds marked glibc and unmarked `.deb` packages, but accepts
+other unmarked builds, because static executables rarely name a libc. A tool
+without a build for the host is an error that lists the builds it has. Any other
+doubt is reported as ambiguous.
 
 The source does not own the ID namespace. Two IDs may refer to the same
 repository, tag, asset, or URL. Conversely, one ID may have only one live
