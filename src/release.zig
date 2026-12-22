@@ -3426,8 +3426,16 @@ fn namesPlatform(description: []const u8) bool {
     return false;
 }
 
+fn startsWithPrerelease(text: []const u8) bool {
+    for ([_][]const u8{ "alpha", "beta", "rc", "pre", "preview", "dev", "nightly", "canary", "snapshot" }) |word| {
+        if (!std.ascii.startsWithIgnoreCase(text, word)) continue;
+        if (text.len == word.len or !std.ascii.isAlphabetic(text[word.len])) return true;
+    }
+    return false;
+}
+
 /// The first version in `description`, such as `3.15.3+20261215` in
-/// `-3.15.3+20261215-aarch64-apple-darwin`.
+/// `-3.15.3+20261215-aarch64-apple-darwin`, with any prerelease part.
 fn describedVersion(description: []const u8) ?[]const u8 {
     var after_platform = false;
     var i: usize = 0;
@@ -3442,7 +3450,7 @@ fn describedVersion(description: []const u8) ?[]const u8 {
         }
         if (description[i] == '.' or !startsWithVersion(rest)) continue;
         const version = for (rest, 0..) |c, end| switch (c) {
-            '-', '_' => break rest[0..end],
+            '-', '_' => if (!startsWithPrerelease(rest[end + 1 ..])) break rest[0..end],
             '.' => if (platformTokenLen(rest[end + 1 ..]) != null) break rest[0..end],
             else => {},
         } else rest;
@@ -3455,8 +3463,8 @@ fn describedVersion(description: []const u8) ?[]const u8 {
 
 /// Compare versions by component, so that `v25.07.1` equals `25.7.1`.
 fn sameVersion(a: []const u8, b: []const u8) bool {
-    var a_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, a, "vV"), ".+");
-    var b_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, b, "vV"), ".+");
+    var a_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, a, "vV"), ".+-_~");
+    var b_parts = std.mem.splitAny(u8, std.mem.trimStart(u8, b, "vV"), ".+-_~");
     while (true) {
         const a_part = a_parts.next() orelse return b_parts.next() == null;
         const b_part = b_parts.next() orelse return false;
@@ -5532,6 +5540,15 @@ test "selectAssetByName selects only builds that suit the host" {
             "cpython-3.14.9+20261215-aarch64-apple-darwin-install_only.tar.gz",
             "cpython-3.15.3+20261215-aarch64-apple-darwin-install_only.tar.gz",
         }, .expected = .ambiguous },
+        .{ .name = "foo", .plat = t_linux_x64, .assets = &.{
+            "foo-x86_64-linux-v1.0.0.tar.gz", "foo-x86_64-linux-v2.0.0.tar.gz",
+        }, .expected = .ambiguous },
+        .{ .name = "foo", .plat = t_linux_x64, .assets = &.{
+            "foo-1.0.0-dev.12-x86_64-linux.tar.gz", "foo-1.0.0-dev.13-x86_64-linux.tar.gz",
+        }, .expected = .ambiguous },
+        .{ .name = "foo", .plat = t_linux_x64, .assets = &.{
+            "foo-1.0.0-beta.1-x86_64-linux.tar.gz", "foo_1.0.0~beta.1-1_amd64.deb",
+        }, .expected = .{ .tool = "foo-1.0.0-beta.1-x86_64-linux.tar.gz" } },
         // Word sizes instead of architectures.
         .{ .name = "trivy", .plat = t_linux_x64, .assets = &.{
             "trivy_0.77.0_Linux-32bit.tar.gz", "trivy_0.77.0_Linux-64bit.tar.gz", "trivy_0.77.0_Linux-ARM64.tar.gz",

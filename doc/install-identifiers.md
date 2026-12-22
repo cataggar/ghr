@@ -331,6 +331,9 @@ first platform or version token: `wazigl-aarch64-macos-1.0.0.tar.zst` is
 - `owner/repo` already holds that tool, for example from an older ghr. The
   install then replaces it, and `ghr list` shows the `?id=` that reproduces it.
 
+If `owner/repo/<tool>` was given to something else with `?id=`, the install is
+refused.
+
 Selectors resolve in this order: exact asset name, unique case-insensitive
 substring, then tool name. Among a tool's assets, ghr selects the wasm module
 with a manifest, else the build for the host. It selects a build only when the

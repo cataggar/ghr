@@ -2871,12 +2871,13 @@ fn stageRequest(
     var unit_request = request;
     unit_request.id = unit_id;
 
+    const has_tool_id = !std.mem.eql(u8, unit_id, request.id);
     try stageArchiveUnit(
         ctx,
         unit_request,
         spec,
         requested_file,
-        if (by_tool_name) release_mod.assetToolName(primary_name) else spec.repo,
+        if (by_tool_name or has_tool_id) release_mod.assetToolName(primary_name) else spec.repo,
         tag_name,
         release.parsed.value.assets,
         primary_assets.items,
@@ -2888,7 +2889,8 @@ fn stageRequest(
 
 /// The ID a native asset installs under, allocator-owned. A tool selected by
 /// name derives `owner/repo/<tool>` (see `install_request.deriveToolId`), unless
-/// that tool is already installed as `owner/repo`, which it then replaces.
+/// that tool is already installed as `owner/repo`, which it then replaces. Fails
+/// when something else was given the derived ID with `?id=`.
 fn archiveUnitId(
     ctx: *const InstallContext,
     request: install_request.InstallRequest,
@@ -2909,16 +2911,21 @@ fn archiveUnitId(
         else => return tool_id,
     };
     defer inventory.deinit(allocator);
-    // Either ID may have been given to something else with `?id=`.
-    if (findRecord(inventory, tool_id)) |tool_unit| {
-        if (recordHoldsTool(tool_unit, spec, selector)) return tool_id;
+    const tool_unit = findRecord(inventory, tool_id);
+    if (tool_unit) |unit| if (recordHoldsTool(unit, spec, selector)) return tool_id;
+    if (findRecord(inventory, request.id)) |repo_unit| {
+        if (recordHoldsTool(repo_unit, spec, selector)) {
+            const repo_id = try allocator.dupe(u8, request.id);
+            allocator.free(tool_id);
+            return repo_id;
+        }
     }
-    const repo_unit = findRecord(inventory, request.id) orelse return tool_id;
-    if (!recordHoldsTool(repo_unit, spec, selector)) return tool_id;
+    if (tool_unit == null) return tool_id;
 
-    const repo_id = try allocator.dupe(u8, request.id);
-    allocator.free(tool_id);
-    return repo_id;
+    try ctx.err_w.print("error: install id '{s}' already holds something else\n", .{tool_id});
+    try ctx.err_w.print("  hint: see it with 'ghr list --full'; uninstall it, or choose another id with \"?id=<id>\"\n", .{});
+    try ctx.err_w.flush();
+    return error.InstallStepFailed;
 }
 
 /// True when `rec`, installed from `spec`'s repository, contains the tool that
@@ -7183,7 +7190,8 @@ test "a tool selected by name gets its own id unless its repository id already h
         installed: ?Installed = null,
         /// Already installed as `example/tool/wazigl`.
         named: ?Installed = null,
-        id: []const u8,
+        /// Null when the install is refused.
+        id: ?[]const u8,
 
         const Installed = struct { asset: []const u8, selector: ?[]const u8 = null, repo: []const u8 = "tool" };
     }{
@@ -7205,6 +7213,9 @@ test "a tool selected by name gets its own id unless its repository id already h
             .named = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst" },
             .id = "example/tool/wazigl",
         },
+        .{ .named = .{ .asset = "wazigl.tar.zst" }, .id = "example/tool/wazigl" },
+        .{ .named = .{ .asset = "fd-v10.2.0-aarch64-apple-darwin.tar.gz", .repo = "fd" }, .id = null },
+        .{ .named = .{ .asset = "wazigc-aarch64-macos-0.9.0.tar.zst" }, .id = null },
     };
     for (cases) |case| {
         var store = try TestStore.init();
@@ -7221,9 +7232,13 @@ test "a tool selected by name gets its own id unless its repository id already h
         }
         var parsed = try parseInstallRequests(t_alloc, case.tokens, &.{}, auth.default_github_host, &store.err.writer);
         defer parsed.deinit();
+        const want = case.id orelse {
+            try std.testing.expectError(error.InstallStepFailed, archiveUnitId(&ctx, parsed.items[0], spec, asset));
+            continue;
+        };
         const id = try archiveUnitId(&ctx, parsed.items[0], spec, asset);
         defer t_alloc.free(id);
-        try std.testing.expectEqualStrings(case.id, id);
+        try std.testing.expectEqualStrings(want, id);
     }
 }
 
