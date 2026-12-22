@@ -255,47 +255,67 @@ pub fn parseRsaPublicKey(bytes: []const u8) RsaPublicKeyError!struct {
     };
 }
 
-const extension_oid = struct {
-    const key_usage = [_]u8{ 0x55, 0x1D, 0x0F };
-    const basic_constraints = [_]u8{ 0x55, 0x1D, 0x13 };
-    const extended_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
+pub const extension_oid = struct {
+    pub const key_usage = [_]u8{ 0x55, 0x1D, 0x0F };
+    pub const basic_constraints = [_]u8{ 0x55, 0x1D, 0x13 };
+    pub const extended_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
 };
 
 pub const ExtensionError = ParseError || error{InvalidCertificateExtension};
 
-/// Return the `extnValue` contents of the extension identified by `target_oid`,
-/// or null when the certificate does not carry it. RFC 5280, section 4.2
-/// forbids repeating an extension, so a repeat is an error rather than a
-/// choice between the two values.
-fn findExtension(cert: Certificate, target_oid: []const u8) ExtensionError!?[]const u8 {
+pub const Extension = struct {
+    critical: bool,
+    /// Contents of `extnValue`.
+    value: []const u8,
+};
+
+fn hasIdentifier(elem: Element, identifier: u8) bool {
+    return @as(u8, @bitCast(elem.identifier)) == identifier;
+}
+
+/// Return the extension identified by `target_oid`, or null when the
+/// certificate does not carry it. RFC 5280, section 4.2 forbids repeating an
+/// extension, so a repeat is an error rather than a choice between the two.
+pub fn findExtension(cert: Certificate, target_oid: []const u8) ExtensionError!?Extension {
     const certificate = try parseElement(cert.buffer, cert.index);
     const tbs = try parseElement(cert.buffer[0..certificate.slice.end], certificate.slice.start);
+    if (!hasIdentifier(certificate, 0x30) or !hasIdentifier(tbs, 0x30))
+        return error.InvalidCertificateExtension;
     const bytes = cert.buffer[0..tbs.slice.end];
 
-    var found: ?[]const u8 = null;
+    var found: ?Extension = null;
     var field_i = tbs.slice.start;
     while (field_i < tbs.slice.end) {
         const field = try parseElement(bytes, field_i);
         field_i = field.slice.end;
         // extensions [3] EXPLICIT Extensions
-        if (@as(u8, @bitCast(field.identifier)) != 0xA3) continue;
+        if (!hasIdentifier(field, 0xA3)) continue;
 
         const extensions = try parseElement(bytes[0..field.slice.end], field.slice.start);
-        if (extensions.identifier.tag != .sequence) return error.InvalidCertificateExtension;
+        if (!hasIdentifier(extensions, 0x30) or extensions.slice.end != field.slice.end)
+            return error.InvalidCertificateExtension;
         var ext_i = extensions.slice.start;
         while (ext_i < extensions.slice.end) {
             const extension = try parseElement(bytes[0..extensions.slice.end], ext_i);
             ext_i = extension.slice.end;
+            if (!hasIdentifier(extension, 0x30)) return error.InvalidCertificateExtension;
             const ext_bytes = bytes[0..extension.slice.end];
 
             const id = try parseElement(ext_bytes, extension.slice.start);
+            if (!hasIdentifier(id, 0x06)) return error.InvalidCertificateExtension;
             if (!mem.eql(u8, ext_bytes[id.slice.start..id.slice.end], target_oid)) continue;
+            if (found != null) return error.InvalidCertificateExtension;
 
+            var critical = false;
             var value = try parseElement(ext_bytes, id.slice.end);
-            if (value.identifier.tag == .boolean) value = try parseElement(ext_bytes, value.slice.end);
-            if (value.identifier.tag != .octetstring or found != null)
+            if (hasIdentifier(value, 0x01)) {
+                if (value.slice.end - value.slice.start != 1) return error.InvalidCertificateExtension;
+                critical = ext_bytes[value.slice.start] != 0;
+                value = try parseElement(ext_bytes, value.slice.end);
+            }
+            if (!hasIdentifier(value, 0x04) or value.slice.end != extension.slice.end)
                 return error.InvalidCertificateExtension;
-            found = ext_bytes[value.slice.start..value.slice.end];
+            found = .{ .critical = critical, .value = ext_bytes[value.slice.start..value.slice.end] };
         }
     }
     return found;
@@ -304,7 +324,8 @@ fn findExtension(cert: Certificate, target_oid: []const u8) ExtensionError!?[]co
 /// Report whether `cert` names `purpose_oid` in its extended key usage. A
 /// certificate without the extension names no purpose, so the answer is false.
 pub fn hasExtendedKeyUsage(cert: Certificate, purpose_oid: []const u8) ExtensionError!bool {
-    const value = (try findExtension(cert, &extension_oid.extended_key_usage)) orelse return false;
+    const extension = (try findExtension(cert, &extension_oid.extended_key_usage)) orelse return false;
+    const value = extension.value;
     const purposes = try parseElement(value, 0);
     if (purposes.identifier.tag != .sequence or purposes.slice.end != value.len)
         return error.InvalidCertificateExtension;
@@ -345,28 +366,65 @@ pub fn verifyIssuance(
     try subject.verify(issuer, verify_at);
 }
 
-fn requireCertificateAuthority(cert: Certificate, intermediates_below: u32) IssuanceError!void {
-    const constraints = (try findExtension(cert, &extension_oid.basic_constraints)) orelse
-        return error.CertificateIssuerNotAuthorized;
+const BasicConstraints = struct {
+    is_ca: bool = false,
+    /// pathLenConstraint without leading zero octets, or null when unlimited.
+    max_intermediates: ?[]const u8 = null,
+};
+
+fn parseBasicConstraints(cert: Certificate) ExtensionError!BasicConstraints {
+    const extension = (try findExtension(cert, &extension_oid.basic_constraints)) orelse return .{};
+    const constraints = extension.value;
     const sequence = try parseElement(constraints, 0);
     if (sequence.identifier.tag != .sequence or sequence.slice.end != constraints.len)
         return error.InvalidCertificateExtension;
     // cA is DEFAULT FALSE, so DER omits it for an end-entity certificate.
-    if (sequence.slice.start == sequence.slice.end) return error.CertificateIssuerNotAuthorized;
+    if (sequence.slice.start == sequence.slice.end) return .{};
     const ca = try parseElement(constraints, sequence.slice.start);
-    if (ca.identifier.tag != .boolean or ca.slice.end - ca.slice.start != 1 or
-        constraints[ca.slice.start] == 0)
-        return error.CertificateIssuerNotAuthorized;
+    // A path length is only meaningful, and only allowed, alongside cA.
+    if (!hasIdentifier(ca, 0x01) or ca.slice.end - ca.slice.start != 1)
+        return error.InvalidCertificateExtension;
 
+    var result: BasicConstraints = .{ .is_ca = constraints[ca.slice.start] != 0 };
     if (ca.slice.end < sequence.slice.end) {
         const path_len = try parseElement(constraints, ca.slice.end);
         if (path_len.identifier.tag != .integer or path_len.slice.end != sequence.slice.end)
             return error.InvalidCertificateExtension;
-        const max_intermediates = mem.trimStart(
+        result.max_intermediates = mem.trimStart(
             u8,
             constraints[path_len.slice.start..path_len.slice.end],
             "\x00",
         );
+    }
+    return result;
+}
+
+pub fn isCertificateAuthority(cert: Certificate) ExtensionError!bool {
+    return (try parseBasicConstraints(cert)).is_ca;
+}
+
+/// Masks for the first octet of the keyUsage BIT STRING.
+pub const key_usage = struct {
+    pub const digital_signature: u8 = 0x80;
+    pub const non_repudiation: u8 = 0x40;
+    pub const key_cert_sign: u8 = 0x04;
+};
+
+/// Report whether keyUsage allows any use in `mask`. A certificate without the
+/// extension does not restrict its key, so the answer is true.
+pub fn allowsKeyUsage(cert: Certificate, mask: u8) ExtensionError!bool {
+    const extension = (try findExtension(cert, &extension_oid.key_usage)) orelse return true;
+    const bits = try parseElement(extension.value, 0);
+    if (!hasIdentifier(bits, 0x03) or bits.slice.end - bits.slice.start < 2 or
+        bits.slice.end != extension.value.len)
+        return error.InvalidCertificateExtension;
+    return extension.value[bits.slice.start + 1] & mask != 0;
+}
+
+fn requireCertificateAuthority(cert: Certificate, intermediates_below: u32) IssuanceError!void {
+    const constraints = try parseBasicConstraints(cert);
+    if (!constraints.is_ca) return error.CertificateIssuerNotAuthorized;
+    if (constraints.max_intermediates) |max_intermediates| {
         // Chains are capped well below 256 certificates, so only a
         // single-octet limit can be exceeded.
         if (max_intermediates.len == 0) {
@@ -376,14 +434,8 @@ fn requireCertificateAuthority(cert: Certificate, intermediates_below: u32) Issu
         }
     }
 
-    if (try findExtension(cert, &extension_oid.key_usage)) |key_usage| {
-        const bits = try parseElement(key_usage, 0);
-        if (bits.identifier.tag != .bitstring or bits.slice.end - bits.slice.start < 2)
-            return error.InvalidCertificateExtension;
-        const key_cert_sign: u8 = 0x04;
-        if (key_usage[bits.slice.start + 1] & key_cert_sign == 0)
-            return error.CertificateIssuerNotAuthorized;
-    }
+    if (!try allowsKeyUsage(cert, key_usage.key_cert_sign))
+        return error.CertificateIssuerNotAuthorized;
 }
 
 test "malformed DER elements return errors instead of panicking" {
