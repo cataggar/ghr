@@ -2909,7 +2909,10 @@ fn archiveUnitId(
         else => return tool_id,
     };
     defer inventory.deinit(allocator);
-    if (findRecord(inventory, tool_id) != null) return tool_id;
+    // Either ID may have been given to something else with `?id=`.
+    if (findRecord(inventory, tool_id)) |tool_unit| {
+        if (recordHoldsTool(tool_unit, spec, selector)) return tool_id;
+    }
     const repo_unit = findRecord(inventory, request.id) orelse return tool_id;
     if (!recordHoldsTool(repo_unit, spec, selector)) return tool_id;
 
@@ -7176,9 +7179,13 @@ test "a tool selected by name gets its own id unless its repository id already h
     const spec: Spec = .{ .owner = "example", .repo = "tool", .tag = null };
     const cases = [_]struct {
         tokens: []const []const u8 = &.{"example/tool/wazigl"},
-        /// Asset and selector already installed as `example/tool`.
-        installed: ?struct { asset: []const u8, selector: ?[]const u8 = null, repo: []const u8 = "tool" } = null,
+        /// Already installed as `example/tool`.
+        installed: ?Installed = null,
+        /// Already installed as `example/tool/wazigl`.
+        named: ?Installed = null,
         id: []const u8,
+
+        const Installed = struct { asset: []const u8, selector: ?[]const u8 = null, repo: []const u8 = "tool" };
     }{
         .{ .id = "example/tool/wazigl" },
         .{ .tokens = &.{ "example/tool/wazigl", "?id=mine" }, .id = "mine" },
@@ -7188,13 +7195,24 @@ test "a tool selected by name gets its own id unless its repository id already h
         .{ .installed = .{ .asset = "renamed.zip", .selector = "wazigl" }, .id = "example/tool" },
         .{ .installed = .{ .asset = "wazigc-aarch64-macos-0.9.0.tar.zst" }, .id = "example/tool/wazigl" },
         .{ .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst", .repo = "fork" }, .id = "example/tool/wazigl" },
+        .{
+            .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst" },
+            .named = .{ .asset = "jq-macos-arm64", .repo = "jq" },
+            .id = "example/tool",
+        },
+        .{
+            .installed = .{ .asset = "wazigl-aarch64-macos-0.8.0.tar.zst" },
+            .named = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst" },
+            .id = "example/tool/wazigl",
+        },
     };
     for (cases) |case| {
         var store = try TestStore.init();
         defer store.deinit();
         const ctx = store.ctx();
-        if (case.installed) |installed| {
-            const unit = try tStageUnit(&ctx, "example/tool", &.{"bin/x"}, &.{});
+        for ([_]?@TypeOf(case).Installed{ case.installed, case.named }, [_][]const u8{ "example/tool", "example/tool/wazigl" }, [_][]const u8{ "bin/x", "bin/y" }) |maybe_installed, id, command| {
+            const installed = maybe_installed orelse continue;
+            const unit = try tStageUnit(&ctx, id, &.{command}, &.{});
             defer unit.destroy();
             unit.source.repo = installed.repo;
             unit.source.asset_selector = installed.selector;
