@@ -1081,7 +1081,11 @@ fn renderListArguments(allocator: std.mem.Allocator, rec: install_state.Inventor
                 if (is_wasm_unit or selector_needs_url) break :tool_id null;
                 const selector = src.asset_selector orelse break :tool_id null;
                 const asset = (if (rec.resolved) |resolved| resolved.asset else null) orelse break :tool_id null;
-                break :tool_id try install_request.deriveToolId(allocator, repo_id, repo, selector, asset);
+                break :tool_id install_request.deriveToolId(allocator, repo_id, repo, selector, asset) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Such a tool is only installed with an explicit ID.
+                    error.InvalidToolId => try allocator.dupe(u8, ""),
+                };
             };
             defer if (tool_id) |value| allocator.free(value);
             if (!std.ascii.eqlIgnoreCase(request_id, tool_id orelse repo_id)) {
@@ -1701,8 +1705,12 @@ test "list omits the id only when the selected tool would derive it" {
     rec.source.?.owner = "wazig-dev";
     rec.source.?.repo = "wazig";
     rec.resolved.?.tag = "v1.0.0-beta.1";
-    rec.resolved.?.asset = "wazigl-aarch64-macos-1.0.0-beta.1.tar.zst";
-    const cases = [_]struct { id: []const u8, selector: []const u8, line: []const u8 }{
+    const cases = [_]struct {
+        id: []const u8,
+        selector: []const u8,
+        asset: []const u8 = "wazigl-aarch64-macos-1.0.0-beta.1.tar.zst",
+        line: []const u8,
+    }{
         .{
             .id = "wazig-dev/wazig/wazigl",
             .selector = "wazigl",
@@ -1723,10 +1731,17 @@ test "list omits the id only when the selected tool would derive it" {
             .selector = "wazigl-aarch64-macos",
             .line = "wazig-dev/wazig/wazigl-aarch64-macos@v1.0.0-beta.1 ?id=wazig-dev/wazig/wazigl\n",
         },
+        .{
+            .id = "wazig-dev/wazig",
+            .selector = "wazigl+x",
+            .asset = "wazigl+x-aarch64-macos.zip",
+            .line = "wazig-dev/wazig/wazigl+x@v1.0.0-beta.1 ?id=wazig-dev/wazig\n",
+        },
     };
     for (cases) |case| {
         rec.id = case.id;
         rec.source.?.asset_selector = case.selector;
+        rec.resolved.?.asset = case.asset;
         var records = [_]install_state.InventoryRecord{rec};
         const text = try tListRender(&records, .tags);
         defer t_list_alloc.free(text);

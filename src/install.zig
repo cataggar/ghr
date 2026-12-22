@@ -2901,8 +2901,16 @@ fn archiveUnitId(
     if (request.id_origin == .explicit or request.source != .github_file)
         return allocator.dupe(u8, request.id);
     const selector = request.source.github_file.file;
-    const tool_id = (try install_request.deriveToolId(allocator, request.id, spec.repo, selector, asset_name)) orelse
-        return allocator.dupe(u8, request.id);
+    const derived = install_request.deriveToolId(allocator, request.id, spec.repo, selector, asset_name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidToolId => {
+            try ctx.err_w.print("error: '{s}' cannot be part of an install id\n", .{selector});
+            try ctx.err_w.print("  hint: choose an id with \"?id=<id>\"\n", .{});
+            try ctx.err_w.flush();
+            return error.InstallStepFailed;
+        },
+    };
+    const tool_id = derived orelse return allocator.dupe(u8, request.id);
     errdefer allocator.free(tool_id);
 
     // Unreadable install state is reported by `planAndCommit`.
@@ -2935,9 +2943,6 @@ fn recordHoldsTool(rec: install_state.InventoryRecord, spec: Spec, selector: []c
         if (source.kind != .github) return false;
         if (!std.ascii.eqlIgnoreCase(source.owner orelse return false, spec.owner)) return false;
         if (!std.ascii.eqlIgnoreCase(source.repo orelse return false, spec.repo)) return false;
-        if (source.asset_selector) |previous| {
-            if (std.ascii.eqlIgnoreCase(previous, selector)) return true;
-        }
     }
     const asset = (if (rec.resolved) |resolved| resolved.asset else rec.asset) orelse return false;
     return std.ascii.eqlIgnoreCase(release_mod.assetToolName(asset), selector);
@@ -7182,10 +7187,10 @@ test "install cache key orders requests that share an id and separates derived i
 
 test "a tool selected by name gets its own id unless its repository id already holds it" {
     if (host_is_windows) return error.SkipZigTest;
-    const asset = "wazigl-aarch64-macos-1.0.0.tar.zst";
     const spec: Spec = .{ .owner = "example", .repo = "tool", .tag = null };
     const cases = [_]struct {
         tokens: []const []const u8 = &.{"example/tool/wazigl"},
+        asset: []const u8 = "wazigl-aarch64-macos-1.0.0.tar.zst",
         /// Already installed as `example/tool`.
         installed: ?Installed = null,
         /// Already installed as `example/tool/wazigl`.
@@ -7200,7 +7205,8 @@ test "a tool selected by name gets its own id unless its repository id already h
         .{ .tokens = &.{"example/tool/wazigl-aarch64"}, .id = "example/tool" },
         .{ .tokens = &.{"https://github.com/example/tool/releases/download/v1/wazigl"}, .id = "example/tool" },
         .{ .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst" }, .id = "example/tool" },
-        .{ .installed = .{ .asset = "renamed.zip", .selector = "wazigl" }, .id = "example/tool" },
+        .{ .installed = .{ .asset = "wazigc-linux.zip", .selector = "wazigl" }, .id = "example/tool/wazigl" },
+        .{ .tokens = &.{"example/tool/clang+llvm"}, .asset = "clang+llvm-23.1.8-macos.tar.xz", .id = null },
         .{ .installed = .{ .asset = "wazigc-aarch64-macos-0.9.0.tar.zst" }, .id = "example/tool/wazigl" },
         .{ .installed = .{ .asset = "wazigl-aarch64-macos-0.9.0.tar.zst", .repo = "fork" }, .id = "example/tool/wazigl" },
         .{
@@ -7233,10 +7239,10 @@ test "a tool selected by name gets its own id unless its repository id already h
         var parsed = try parseInstallRequests(t_alloc, case.tokens, &.{}, auth.default_github_host, &store.err.writer);
         defer parsed.deinit();
         const want = case.id orelse {
-            try std.testing.expectError(error.InstallStepFailed, archiveUnitId(&ctx, parsed.items[0], spec, asset));
+            try std.testing.expectError(error.InstallStepFailed, archiveUnitId(&ctx, parsed.items[0], spec, case.asset));
             continue;
         };
-        const id = try archiveUnitId(&ctx, parsed.items[0], spec, asset);
+        const id = try archiveUnitId(&ctx, parsed.items[0], spec, case.asset);
         defer t_alloc.free(id);
         try std.testing.expectEqualStrings(want, id);
     }

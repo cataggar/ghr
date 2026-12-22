@@ -615,14 +615,15 @@ fn canonicalGitHubId(
 /// `<base_id>/<tool>`, so tools from one repository are separate units. Returns
 /// null when `base_id` applies instead: the selector is the full asset name or
 /// some other part of it, or the tool is named after the repository, which is
-/// what a bare `owner/repo` source installs. The result is allocator-owned.
+/// what a bare `owner/repo` source installs. Fails when the tool's name cannot
+/// be part of an ID, as with `clang+llvm`. The result is allocator-owned.
 pub fn deriveToolId(
     allocator: std.mem.Allocator,
     base_id: []const u8,
     repo: []const u8,
     selector: []const u8,
     asset_name: []const u8,
-) std.mem.Allocator.Error!?[]u8 {
+) error{ OutOfMemory, InvalidToolId }!?[]u8 {
     if (std.mem.eql(u8, selector, asset_name)) return null;
     const tool = release.assetToolName(asset_name);
     if (!std.ascii.eqlIgnoreCase(selector, tool)) return null;
@@ -631,7 +632,7 @@ pub fn deriveToolId(
     defer allocator.free(joined);
     return canonicalizeId(allocator, joined) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => null,
+        else => error.InvalidToolId,
     };
 }
 
@@ -698,8 +699,14 @@ test "deriveToolId names native tools other than the repository's own" {
         .{ .repo = "wazig", .selector = "wazigl.zip", .asset = "wazigl.zip", .id = null },
         .{ .repo = "tools", .selector = "jq", .asset = "jq", .id = null },
         .{ .repo = "Bat", .selector = "bat", .asset = "bat-v0.24.0-x86_64-linux.tar.gz", .id = null },
-        .{ .repo = "llvm", .selector = "clang+llvm", .asset = "clang+llvm-18.1.8-x86_64-linux.tar.xz", .id = null },
     };
+    try std.testing.expectError(error.InvalidToolId, deriveToolId(
+        std.testing.allocator,
+        "llvm/llvm-project",
+        "llvm-project",
+        "clang+llvm",
+        "clang+llvm-18.1.8-x86_64-linux.tar.xz",
+    ));
     for (cases) |case| {
         const base = try std.fmt.allocPrint(std.testing.allocator, "o/{s}", .{case.repo});
         defer std.testing.allocator.free(base);

@@ -328,20 +328,26 @@ first platform or version token: `wazigl-aarch64-macos-1.0.0.tar.zst` is
 - the selector is a full asset name, a different part of one, or a URL;
 - the tool is named after the repository, which is what the bare form installs;
   or
-- `owner/repo` already holds that tool, for example from an older ghr. The
-  install then replaces it, and `ghr list` shows the `?id=` that reproduces it.
+- `owner/repo` already holds that tool, for example from an older ghr, and
+  `owner/repo/<tool>` does not. The install then replaces it, and `ghr list`
+  shows the `?id=` that reproduces it.
 
-If `owner/repo/<tool>` was given to something else with `?id=`, the install is
-refused.
+The install is refused if `owner/repo/<tool>` was given to something else with
+`?id=`, or if the tool's name cannot be part of an ID, as with `clang+llvm`. Use
+`?id=` to choose another ID.
 
 Selectors resolve in this order: exact asset name, unique case-insensitive
-substring, then tool name. Among a tool's assets, ghr selects the wasm module
-with a manifest, else the build for the host. It selects a build only when the
-name shows that it suits the host, and never chooses between versions. On a musl
-host it rejects builds marked glibc and unmarked `.deb` packages, but accepts
-other unmarked builds, because static executables rarely name a libc. A tool
-without a build for the host is an error that lists the builds it has. Any other
-doubt is reported as ambiguous.
+substring, then tool name. For a tool name, ghr selects the tool's wasm module if
+it has a manifest, else its build for the host. It selects a build only when it
+understands every word after the tool's name as a version, operating system,
+architecture, or libc, and the operating system is stated or implied by the libc
+or file type. Another word may name a variant that only you can choose, such as
+`cuda` or `debug`. Without an architecture, a build counts as x86_64, or on macOS
+as suitable for every Mac. ghr never chooses between versions, and on a musl host
+it rejects glibc builds, `.deb` packages without a libc, and AppImages.
+
+A tool without a build for the host is an error that lists the builds it has. Any
+other doubt is reported as ambiguous, with the assets to choose from.
 
 The source does not own the ID namespace. Two IDs may refer to the same
 repository, tag, asset, or URL. Conversely, one ID may have only one live
