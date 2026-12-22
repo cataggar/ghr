@@ -186,7 +186,8 @@ jobs:
   build-and-test:
     # The only required status check on main. Every job in `needs` must succeed,
     # except that the macOS tests may also be cancelled before they get a
-    # runner. The other macOS jobs are optional, so they are not listed here.
+    # runner, if no earlier attempt says otherwise (see scripts/ci_gate.py).
+    # The other macOS jobs are optional, so they are not listed here.
     name: Build & Test
     runs-on: ubuntu-22.04
     timeout-minutes: 10

@@ -11,6 +11,10 @@ was already running is cancelled or times out, so this script asks the jobs API
 which one happened. The gate fails unless the API clearly shows that the job
 never got a runner.
 
+A rerun must not hide an earlier result for the same commit. If the job got a
+runner in an earlier attempt of this run, the latest such attempt decides: the
+gate passes if the job succeeded there, and fails otherwise.
+
 Usage: ci_gate.py <macos-job-id> <macos-job-name>
 
 The environment supplies ``NEEDS`` (``toJSON(needs)``), ``GITHUB_TOKEN`` with
@@ -26,6 +30,7 @@ import urllib.request
 
 LOOKUP_TRIES = 5
 RETRY_SECONDS = 5
+NO_RUNNER = "no runner"
 
 
 def fetch_json(url: str):
@@ -41,48 +46,70 @@ def fetch_json(url: str):
         return json.load(response)
 
 
-def list_jobs(fetch) -> list[dict]:
-    """Return every job of this attempt. After a partial rerun, that includes
-    the jobs carried over from earlier attempts."""
+def list_jobs(attempt: int, fetch) -> list[dict]:
+    """Return every job of an attempt. After a partial rerun, that includes the
+    jobs carried over from earlier attempts."""
     env = os.environ
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/"
-        f"{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}/jobs"
+        f"{env['GITHUB_RUN_ID']}/attempts/{attempt}/jobs"
     )
     jobs: list[dict] = []
     page = 1
     while True:
         body = fetch(f"{url}?per_page=100&page={page}")
         jobs += body["jobs"]
-        if not body["jobs"] or len(jobs) >= body["total_count"]:
+        if len(jobs) >= body["total_count"]:
             return jobs
+        if not body["jobs"]:
+            raise ValueError(f"listed only {len(jobs)} of {body['total_count']} jobs")
         page += 1
 
 
-def never_got_runner(jobs: list[dict], name: str) -> bool:
-    """Say whether the cancelled job ``name`` never got a runner. Raise if the
-    jobs do not settle it."""
+def job_outcome(jobs: list[dict], name: str) -> str:
+    """Return the conclusion of the job ``name``, or ``NO_RUNNER`` if it was
+    cancelled before it got a runner. Raise if the jobs do not settle it."""
     matches = [job for job in jobs if job["name"] == name]
     if len(matches) != 1:
         raise ValueError(f"found {len(matches)} jobs named {name!r}")
     job = matches[0]
-    if (job["status"], job["conclusion"]) != ("completed", "cancelled"):
-        raise ValueError(f"job is {job['status']}/{job['conclusion']}")
+    if job["status"] != "completed":
+        raise ValueError(f"job is {job['status']}")
     # Empty steps are not enough: a job that ran can also be listed without
     # its steps, for example after a timeout.
-    return not job["runner_id"] and not job["runner_name"] and job["steps"] == []
+    if job["runner_id"] or job["runner_name"] or job["steps"] != []:
+        return job["conclusion"]
+    if job["conclusion"] != "cancelled":
+        raise ValueError(f"job is {job['conclusion']} without a runner")
+    return NO_RUNNER
 
 
-def look_up(name: str, fetch, sleep) -> bool | None:
-    """``never_got_runner``, or None if the API gives no usable answer."""
-    for attempt in range(LOOKUP_TRIES):
-        if attempt:
+def look_up(name: str, attempt: int, fetch, sleep) -> str | None:
+    """``job_outcome``, or None if the API gives no usable answer."""
+    for tries in range(LOOKUP_TRIES):
+        if tries:
             sleep(RETRY_SECONDS)
         try:
-            return never_got_runner(list_jobs(fetch), name)
+            return job_outcome(list_jobs(attempt, fetch), name)
         except Exception as error:
-            print(f"Looking up {name!r}: {type(error).__name__}: {error}")
+            print(f"Looking up {name!r} in attempt {attempt}: {type(error).__name__}: {error}")
     return None
+
+
+def judge_cancelled(name: str, fetch, sleep) -> tuple[bool, str]:
+    """Decide whether the gate can pass although the job ``name`` was cancelled
+    in this attempt, and say why."""
+    current = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    for attempt in range(current, 0, -1):
+        outcome = look_up(name, attempt, fetch, sleep)
+        if outcome is None:
+            return False, f"could not tell whether it got a runner in attempt {attempt}"
+        if outcome == NO_RUNNER:
+            continue
+        if outcome == "success" and attempt < current:
+            return True, f"it got no runner in this attempt, but succeeded in attempt {attempt}"
+        return False, f"it got a runner in attempt {attempt}, and ended as {outcome}"
+    return True, "it was cancelled before it got a runner"
 
 
 def main(argv: list[str], fetch=fetch_json, sleep=time.sleep) -> int:
@@ -103,16 +130,11 @@ def main(argv: list[str], fetch=fetch_json, sleep=time.sleep) -> int:
         if job_id != macos_id or result != "cancelled":
             errors.append(f"{job_id}: {result}")
             continue
-        excused = look_up(macos_name, fetch, sleep)
+        excused, reason = judge_cancelled(macos_name, fetch, sleep)
         if excused:
-            print(
-                "::warning title=macOS tests did not run::"
-                f"{macos_name} was cancelled before it got a runner"
-            )
-        elif excused is None:
-            errors.append(f"{job_id}: cancelled, but could not tell whether it got a runner")
+            print(f"::warning title=macOS tests did not run::{macos_name}: {reason}")
         else:
-            errors.append(f"{job_id}: cancelled after it got a runner")
+            errors.append(f"{job_id}: cancelled, and {reason}")
 
     for error in errors:
         print(f"::error title=Build & Test::{error}")

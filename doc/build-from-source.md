@@ -97,9 +97,11 @@ GitHub often has no macOS runner available, so macOS jobs are treated
 differently:
 
 - The native macOS unit/help job is required, except that `Build & Test` also
-  accepts it being cancelled before it got a runner. That takes about 15
-  minutes, and shows as a warning on the run.
-  [`scripts/ci_gate.py`](../scripts/ci_gate.py) makes this decision.
+  accepts it being cancelled before it got a runner. GitHub usually cancels it
+  after 15 to 30 minutes, and the run then shows a warning.
+- Rerunning does not clear a macOS failure unless the tests run again. If the
+  job gets no runner in a rerun, the latest attempt in which it did get one
+  decides. [`scripts/ci_gate.py`](../scripts/ci_gate.py) has the exact rules.
 - The macOS setup, install, and download action checks run but are optional.
   Their failures do not block a merge, so look at them before a release.
 
