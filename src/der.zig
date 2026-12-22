@@ -235,6 +235,157 @@ fn parseBitString(cert: Certificate, elem: Element) CertificateParseError!Slice 
     return .{ .start = elem.slice.start + 1, .end = elem.slice.end };
 }
 
+pub const RsaPublicKeyError = ParseError || error{CertificateFieldHasWrongDataType};
+
+/// Bounds-checked replacement for `Certificate.rsa.PublicKey.parseDer`.
+pub fn parseRsaPublicKey(bytes: []const u8) RsaPublicKeyError!struct {
+    modulus: []const u8,
+    exponent: []const u8,
+} {
+    const sequence = try parseElement(bytes, 0);
+    if (sequence.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+    const body = bytes[0..sequence.slice.end];
+    const modulus = try parseElement(body, sequence.slice.start);
+    if (modulus.identifier.tag != .integer) return error.CertificateFieldHasWrongDataType;
+    const exponent = try parseElement(body, modulus.slice.end);
+    if (exponent.identifier.tag != .integer) return error.CertificateFieldHasWrongDataType;
+    return .{
+        .modulus = mem.trimStart(u8, body[modulus.slice.start..modulus.slice.end], "\x00"),
+        .exponent = body[exponent.slice.start..exponent.slice.end],
+    };
+}
+
+const extension_oid = struct {
+    const key_usage = [_]u8{ 0x55, 0x1D, 0x0F };
+    const basic_constraints = [_]u8{ 0x55, 0x1D, 0x13 };
+    const extended_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
+};
+
+pub const ExtensionError = ParseError || error{InvalidCertificateExtension};
+
+/// Return the `extnValue` contents of the extension identified by `target_oid`,
+/// or null when the certificate does not carry it. RFC 5280, section 4.2
+/// forbids repeating an extension, so a repeat is an error rather than a
+/// choice between the two values.
+fn findExtension(cert: Certificate, target_oid: []const u8) ExtensionError!?[]const u8 {
+    const certificate = try parseElement(cert.buffer, cert.index);
+    const tbs = try parseElement(cert.buffer[0..certificate.slice.end], certificate.slice.start);
+    const bytes = cert.buffer[0..tbs.slice.end];
+
+    var found: ?[]const u8 = null;
+    var field_i = tbs.slice.start;
+    while (field_i < tbs.slice.end) {
+        const field = try parseElement(bytes, field_i);
+        field_i = field.slice.end;
+        // extensions [3] EXPLICIT Extensions
+        if (@as(u8, @bitCast(field.identifier)) != 0xA3) continue;
+
+        const extensions = try parseElement(bytes[0..field.slice.end], field.slice.start);
+        if (extensions.identifier.tag != .sequence) return error.InvalidCertificateExtension;
+        var ext_i = extensions.slice.start;
+        while (ext_i < extensions.slice.end) {
+            const extension = try parseElement(bytes[0..extensions.slice.end], ext_i);
+            ext_i = extension.slice.end;
+            const ext_bytes = bytes[0..extension.slice.end];
+
+            const id = try parseElement(ext_bytes, extension.slice.start);
+            if (!mem.eql(u8, ext_bytes[id.slice.start..id.slice.end], target_oid)) continue;
+
+            var value = try parseElement(ext_bytes, id.slice.end);
+            if (value.identifier.tag == .boolean) value = try parseElement(ext_bytes, value.slice.end);
+            if (value.identifier.tag != .octetstring or found != null)
+                return error.InvalidCertificateExtension;
+            found = ext_bytes[value.slice.start..value.slice.end];
+        }
+    }
+    return found;
+}
+
+/// Report whether `cert` names `purpose_oid` in its extended key usage. A
+/// certificate without the extension names no purpose, so the answer is false.
+pub fn hasExtendedKeyUsage(cert: Certificate, purpose_oid: []const u8) ExtensionError!bool {
+    const value = (try findExtension(cert, &extension_oid.extended_key_usage)) orelse return false;
+    const purposes = try parseElement(value, 0);
+    if (purposes.identifier.tag != .sequence or purposes.slice.end != value.len)
+        return error.InvalidCertificateExtension;
+    var i = purposes.slice.start;
+    while (i < purposes.slice.end) {
+        const purpose = try parseElement(value, i);
+        i = purpose.slice.end;
+        if (mem.eql(u8, value[purpose.slice.start..purpose.slice.end], purpose_oid)) return true;
+    }
+    return false;
+}
+
+pub const IssuanceError = ExtensionError || RsaPublicKeyError || Certificate.Parsed.VerifyError || error{
+    /// The issuer is not a CA, may not sign certificates, or is further from
+    /// the leaf than its path length constraint allows.
+    CertificateIssuerNotAuthorized,
+};
+
+/// Verify that `issuer` issued `subject` and was entitled to.
+///
+/// `Certificate.Parsed.verify` checks the names, the subject's validity window,
+/// and the signature. It does not check that the issuer is a certificate
+/// authority, so on its own it lets the holder of any certificate under a
+/// trusted root issue further certificates that appear to chain to that root.
+///
+/// `intermediates_below` is the number of non-self-issued CA certificates
+/// between `issuer` and the leaf, as counted by RFC 5280, section 4.2.1.9.
+pub fn verifyIssuance(
+    subject: Certificate.Parsed,
+    issuer: Certificate.Parsed,
+    verify_at: i64,
+    intermediates_below: u32,
+) IssuanceError!void {
+    try requireCertificateAuthority(issuer.certificate, intermediates_below);
+    // `Parsed.verify` hands an RSA issuer key to the unchecked standard-library
+    // parser, so reject one it would read out of bounds first.
+    if (issuer.pub_key_algo == .rsaEncryption) _ = try parseRsaPublicKey(issuer.pubKey());
+    try subject.verify(issuer, verify_at);
+}
+
+fn requireCertificateAuthority(cert: Certificate, intermediates_below: u32) IssuanceError!void {
+    const constraints = (try findExtension(cert, &extension_oid.basic_constraints)) orelse
+        return error.CertificateIssuerNotAuthorized;
+    const sequence = try parseElement(constraints, 0);
+    if (sequence.identifier.tag != .sequence or sequence.slice.end != constraints.len)
+        return error.InvalidCertificateExtension;
+    // cA is DEFAULT FALSE, so DER omits it for an end-entity certificate.
+    if (sequence.slice.start == sequence.slice.end) return error.CertificateIssuerNotAuthorized;
+    const ca = try parseElement(constraints, sequence.slice.start);
+    if (ca.identifier.tag != .boolean or ca.slice.end - ca.slice.start != 1 or
+        constraints[ca.slice.start] == 0)
+        return error.CertificateIssuerNotAuthorized;
+
+    if (ca.slice.end < sequence.slice.end) {
+        const path_len = try parseElement(constraints, ca.slice.end);
+        if (path_len.identifier.tag != .integer or path_len.slice.end != sequence.slice.end)
+            return error.InvalidCertificateExtension;
+        const max_intermediates = mem.trimStart(
+            u8,
+            constraints[path_len.slice.start..path_len.slice.end],
+            "\x00",
+        );
+        // Chains are capped well below 256 certificates, so only a
+        // single-octet limit can be exceeded.
+        if (max_intermediates.len == 0) {
+            if (intermediates_below > 0) return error.CertificateIssuerNotAuthorized;
+        } else if (max_intermediates.len == 1 and intermediates_below > max_intermediates[0]) {
+            return error.CertificateIssuerNotAuthorized;
+        }
+    }
+
+    if (try findExtension(cert, &extension_oid.key_usage)) |key_usage| {
+        const bits = try parseElement(key_usage, 0);
+        if (bits.identifier.tag != .bitstring or bits.slice.end - bits.slice.start < 2)
+            return error.InvalidCertificateExtension;
+        const key_cert_sign: u8 = 0x04;
+        if (key_usage[bits.slice.start + 1] & key_cert_sign == 0)
+            return error.CertificateIssuerNotAuthorized;
+    }
+}
+
 test "malformed DER elements return errors instead of panicking" {
     // Every case below indexes out of bounds under `der.Element.parse`.
     try std.testing.expectError(error.InvalidDerElement, parseElement("", 0));
@@ -413,5 +564,31 @@ test "no unchecked DER parsers remain in the verifiers" {
     }) |source| {
         try std.testing.expect(mem.indexOf(u8, source, "Element.parse(") == null);
         try std.testing.expect(mem.indexOf(u8, source, ".parse()") == null);
+        try std.testing.expect(mem.indexOf(u8, source, "PublicKey.parseDer(") == null);
     }
+}
+
+test "malformed RSA public keys return errors instead of panicking" {
+    const allocator = std.testing.allocator;
+    const der_bytes = try testDecodePem(allocator, test_rsa_cert_pem);
+    defer allocator.free(der_bytes);
+    const cert = try parseCertificate(.{ .buffer = der_bytes, .index = 0 });
+    const key = cert.pubKey();
+
+    const ours = try parseRsaPublicKey(key);
+    const theirs = try Certificate.rsa.PublicKey.parseDer(key);
+    try std.testing.expectEqualSlices(u8, theirs.modulus, ours.modulus);
+    try std.testing.expectEqualSlices(u8, theirs.exponent, ours.exponent);
+
+    for (0..key.len) |cut|
+        try std.testing.expectError(error.InvalidDerElement, parseRsaPublicKey(key[0..cut]));
+
+    // The exponent `02 03 01 00 01` ends the key. Lengthening it runs past the
+    // buffer, which panicked inside `Parsed.verify` for an issuer's key.
+    der_bytes[cert.pub_key_slice.end - 4] = 0x7F;
+    try std.testing.expectError(error.InvalidDerElement, parseRsaPublicKey(key));
+    try std.testing.expectError(
+        error.InvalidDerElement,
+        verifyIssuance(cert, cert, @intCast(cert.validity.not_before), 0),
+    );
 }

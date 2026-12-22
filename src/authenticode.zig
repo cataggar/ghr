@@ -600,6 +600,7 @@ pub const oid = struct {
     pub const content_type = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03 };
     pub const signing_time = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x05 };
     pub const countersignature = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x06 };
+    pub const code_signing = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
     pub const timestamp_token = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0E };
     /// Microsoft's variant of the RFC 3161 timestamp counter-signature
     /// attribute (`szOID_RFC3161_counterSign`). DigiCert and other
@@ -1083,11 +1084,12 @@ pub const VerifyError = error{
     SignerCertMismatch,
     BundleSignerMismatch,
     InvalidTsaExtendedKeyUsage,
+    InvalidSignerExtendedKeyUsage,
     InvalidDerElement,
     UnsupportedSignerKeyType,
     InvalidCertificateChoice,
     OutOfMemory,
-} || Pkcs7Error || der.ParseError || der.CertificateParseError || Certificate.Parsed.VerifyError;
+} || Pkcs7Error || der.ParseError || der.CertificateParseError || der.IssuanceError;
 
 /// Iterator over a CMS `CertificateSet` body (i.e. `signed_data.certificates_raw`,
 /// the body of the `[0] IMPLICIT CertificateSet` wrapper).
@@ -1201,7 +1203,7 @@ fn verifyRsaPkcs1v15(
     pub_key_der: []const u8,
     comptime Hash: type,
 ) VerifyError!void {
-    const pk_components = Certificate.rsa.PublicKey.parseDer(pub_key_der) catch
+    const pk_components = der.parseRsaPublicKey(pub_key_der) catch
         return error.InvalidSignature;
     const exponent = pk_components.exponent;
     const modulus = pk_components.modulus;
@@ -2098,16 +2100,19 @@ test "walkZipPes recovers PE entries from a fabricated archive" {
     try std.testing.expectEqualStrings("tiny.exe", results.items[0].name);
     try std.testing.expectEqualSlices(u8, pe_data, results.items[0].bytes);
 }
-/// Verify that `leaf_der` chains to a root in `trust`, drawing candidate
-/// intermediates from `intermediates_raw` and enforcing every certificate's
-/// validity window against `verify_at`.
+/// Verify that `leaf_der` is a code-signing certificate that chains to a root
+/// in `trust`, drawing candidate intermediates from `intermediates_raw` and
+/// enforcing every certificate's validity window against `verify_at`.
+///
+/// Several of the roots also issue TLS certificates, and `intermediates_raw`
+/// comes from the file being verified. The leaf must therefore name the
+/// code-signing purpose, and every issuer must be a certificate authority.
 ///
 /// Returns the parsed **leaf**, not the last certificate walked. The leaf is
 /// what identifies the signer; returning anything further up the chain
 /// misattributes the signature to a CA.
 ///
-/// Re-uses the std.crypto.Certificate.verify primitive, which
-/// performs the per-step signature verification.
+/// Each step is checked by `der.verifyIssuance`.
 pub fn verifyChain(
     allocator: std.mem.Allocator,
     leaf_der: []const u8,
@@ -2131,7 +2136,10 @@ pub fn verifyChain(
     // capture the leaf now — it is what the caller asked us to verify and
     // what identifies the signer.
     const leaf = subject;
+    if (!try der.hasExtendedKeyUsage(leaf.certificate, &oid.code_signing))
+        return error.InvalidSignerExtendedKeyUsage;
 
+    var intermediates_below: u32 = 0;
     var depth: u8 = 0;
     while (depth < 8) : (depth += 1) {
         const issuer_name = subject.issuer();
@@ -2140,7 +2148,7 @@ pub fn verifyChain(
         if (trust.find(issuer_name)) |issuer_idx| {
             const issuer_cert: Certificate = .{ .buffer = trust.bytes.items, .index = issuer_idx };
             const issuer = der.parseCertificate(issuer_cert) catch return error.InvalidSignature;
-            try subject.verify(issuer, verify_at);
+            try der.verifyIssuance(subject, issuer, verify_at, intermediates_below);
             // Confirm root is valid at the same clock.
             if (verify_at < issuer.validity.not_before) return error.InvalidSignature;
             if (verify_at > issuer.validity.not_after) return error.InvalidSignature;
@@ -2157,7 +2165,8 @@ pub fn verifyChain(
             }
         }
         const issuer = matched orelse return error.InvalidSignature;
-        try subject.verify(issuer, verify_at);
+        try der.verifyIssuance(subject, issuer, verify_at, intermediates_below);
+        if (!std.mem.eql(u8, issuer.issuer(), issuer.subject())) intermediates_below += 1;
         subject = issuer;
     }
     return error.InvalidSignature;
@@ -2529,16 +2538,127 @@ test "legacy PKCS9 countersignature rejects invalid contentType and signingTime"
         ));
     }
 
+    const truncated = try allocator.dupe(u8, counter);
+    defer allocator.free(truncated);
+    try std.testing.expectEqual(@as(u8, 0x82), truncated[1]);
     var cut: usize = 0;
     while (cut < counter.len) : (cut += 1) {
+        // Rewrite the outer length to match, so that parsing gets past the
+        // outer SEQUENCE and reaches the truncated field.
+        if (cut >= 4) std.mem.writeInt(u16, truncated[2..4], @intCast(cut - 4), .big);
         const result = rfc3161.verifyLegacyCountersignature(
             allocator,
-            counter[0..cut],
+            truncated[0..cut],
             original.certificates_raw,
             original.signer.signature,
             trust,
         );
         if (result) |_| return error.TestUnexpectedTimestamp else |_| {}
+    }
+}
+
+test "an invalid RFC 3161 token never falls back to a valid legacy countersignature" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    const original = try parseSignedData(test_legacy_pkcs7_der);
+    const attrs = try der.parseElement(original.signer.unsigned_attrs_raw, 0);
+    const legacy_attr = original.signer.unsigned_attrs_raw[attrs.slice.start..attrs.slice.end];
+
+    for ([_][]const u8{ &oid.timestamp_token, &oid.ms_timestamp_token }) |token_oid| {
+        // Attribute ::= SEQUENCE { OID, SET { SEQUENCE {} } }
+        var token_attr: std.array_list.Managed(u8) = .init(allocator);
+        defer token_attr.deinit();
+        try token_attr.appendSlice(&.{ 0x30, @intCast(token_oid.len + 6), 0x06, @intCast(token_oid.len) });
+        try token_attr.appendSlice(token_oid);
+        try token_attr.appendSlice(&.{ 0x31, 0x02, 0x30, 0x00 });
+
+        for ([_][2][]const u8{
+            .{ token_attr.items, legacy_attr },
+            .{ legacy_attr, token_attr.items },
+        }) |order| {
+            var unsigned: std.array_list.Managed(u8) = .init(allocator);
+            defer unsigned.deinit();
+            try unsigned.appendSlice(&.{ 0xA1, 0x82, 0, 0 });
+            for (order) |attr| try unsigned.appendSlice(attr);
+            std.mem.writeInt(u16, unsigned.items[2..4], @intCast(unsigned.items.len - 4), .big);
+
+            var signer = original.signer;
+            signer.unsigned_attrs_raw = unsigned.items;
+            // Both attributes must be found, or this would pass vacuously.
+            try std.testing.expect((try findUnsignedAttr(signer, &oid.countersignature)) != null);
+            try std.testing.expect((try findUnsignedAttr(signer, token_oid)) != null);
+            try std.testing.expectError(error.InvalidDerElement, verifyTimestamp(
+                allocator,
+                signer,
+                original.certificates_raw,
+                trust,
+                1830297600,
+            ));
+        }
+    }
+}
+
+test "verifyChain requires a code-signing leaf issued only by certificate authorities" {
+    const allocator = std.testing.allocator;
+    const verify_at: i64 = 1798000000; // 2026-12-23, inside every certificate's validity.
+    const root = @embedFile("authenticode/testdata/chain/root.der");
+    const intermediate = @embedFile("authenticode/testdata/chain/intermediate.der");
+    const signer = @embedFile("authenticode/testdata/chain/signer.der");
+
+    var trust: Certificate.Bundle = .empty;
+    defer trust.deinit(allocator);
+    try trust.bytes.appendSlice(allocator, root);
+    try trust.parseCert(allocator, 0, no_wall_clock_filter);
+
+    const leaf = try verifyChain(allocator, signer, intermediate, trust, verify_at);
+    try std.testing.expectEqualStrings("ghr test signer", try extractSubjectCn(leaf));
+
+    const Case = struct { leaf: []const u8, issuers: []const u8, expected: VerifyError };
+    for ([_]Case{
+        // Issued by an end-entity certificate that the root did issue.
+        .{
+            .leaf = @embedFile("authenticode/testdata/chain/non-ca-signer.der"),
+            .issuers = @embedFile("authenticode/testdata/chain/non-ca.der"),
+            .expected = error.CertificateIssuerNotAuthorized,
+        },
+        // Issued by a CA below an intermediate with pathLenConstraint 0.
+        .{
+            .leaf = @embedFile("authenticode/testdata/chain/too-deep-signer.der"),
+            .issuers = @embedFile("authenticode/testdata/chain/too-deep-ca.der") ++ intermediate,
+            .expected = error.CertificateIssuerNotAuthorized,
+        },
+        // Issued by a CA whose keyUsage omits keyCertSign.
+        .{
+            .leaf = @embedFile("authenticode/testdata/chain/no-cert-sign-signer.der"),
+            .issuers = @embedFile("authenticode/testdata/chain/no-cert-sign.der"),
+            .expected = error.CertificateIssuerNotAuthorized,
+        },
+        // A TLS server certificate, issued directly by the root.
+        .{
+            .leaf = @embedFile("authenticode/testdata/chain/tls.der"),
+            .issuers = "",
+            .expected = error.InvalidSignerExtendedKeyUsage,
+        },
+        // A CA certificate carries no extended key usage at all.
+        .{ .leaf = intermediate, .issuers = "", .expected = error.InvalidSignerExtendedKeyUsage },
+    }) |case| {
+        try std.testing.expectError(
+            case.expected,
+            verifyChain(allocator, case.leaf, case.issuers, trust, verify_at),
+        );
+    }
+}
+
+test "embedded Authenticode roots may issue certificates" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    // Each root is self-signed, so it is its own issuer.
+    var roots = trust.map.valueIterator();
+    while (roots.next()) |index| {
+        const root = try der.parseCertificate(.{ .buffer = trust.bytes.items, .index = index.* });
+        try der.verifyIssuance(root, root, @intCast(root.validity.not_before), 0);
     }
 }
 

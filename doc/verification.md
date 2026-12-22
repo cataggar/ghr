@@ -211,7 +211,9 @@ publishes. Minisign verification additionally needs a caller-supplied key:
      SignedData and must chain to an existing trusted root and have the
      timestamping-only extended key usage. A legacy `contentType` may be
      absent, as specified by CMS, or `pkcs7-data`, as emitted by
-     Authenticode TSAs; other values are rejected.
+     Authenticode TSAs; other values are rejected. SHA-1
+     countersignatures are not accepted. When an RFC 3161 token is
+     present it must verify; there is no fallback to a legacy one.
   5. Walk the X.509 chain from the signer cert through the
      intermediates carried in the SignedData's `certificates` SET to
      one of the 15 embedded trust roots (Microsoft Identity
@@ -223,6 +225,11 @@ publishes. Minisign verification additionally needs a caller-supplied key:
      remain trustworthy past the signer cert's `notAfter`. The wall
      clock plays no part in certificate validity anywhere in this
      path, including the construction of the trust root set itself.
+     The signer certificate must carry the code-signing extended key
+     usage. In both this chain and the TSA chain, every issuer must be
+     a certificate authority (`basicConstraints` with `cA` set, and
+     `keyCertSign` when `keyUsage` is present) and must respect its
+     path length constraint.
 
   Authenticode is fail-closed when a PE inside the asset carries a
   signature that doesn't verify, and fail-open when no PE carries any

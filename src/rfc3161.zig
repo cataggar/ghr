@@ -106,7 +106,7 @@ pub const VerifyError = error{
     InvalidSigningTime,
     MissingSigningTimeAttr,
     OutOfMemory,
-} || der.ParseError || der.CertificateParseError || Certificate.Parsed.VerifyError;
+} || der.ParseError || der.CertificateParseError || der.IssuanceError;
 
 /// Verify an RFC 3161 token over detached `signed_message` bytes.
 ///
@@ -557,7 +557,7 @@ fn verifyRsa(
     public_key_der: []const u8,
     comptime Hash: type,
 ) VerifyError!void {
-    const components = Certificate.rsa.PublicKey.parseDer(public_key_der) catch
+    const components = der.parseRsaPublicKey(public_key_der) catch
         return error.InvalidSignature;
     if (components.exponent.len > components.modulus.len or
         signature.len != components.modulus.len)
@@ -769,6 +769,7 @@ fn verifyChain(
     var subject_cert: Certificate = .{ .buffer = leaf_der, .index = 0 };
     var subject = der.parseCertificate(subject_cert) catch return error.InvalidSignature;
 
+    var intermediates_below: u32 = 0;
     var depth: u8 = 0;
     while (depth < 8) : (depth += 1) {
         const issuer_name = subject.issuer();
@@ -778,11 +779,12 @@ fn verifyChain(
                 .index = issuer_index,
             };
             const issuer = der.parseCertificate(issuer_cert) catch return error.InvalidSignature;
-            try subject.verify(issuer, verify_at);
+            try der.verifyIssuance(subject, issuer, verify_at, intermediates_below);
             if (verify_at < issuer.validity.not_before or
                 verify_at > issuer.validity.not_after)
                 return error.InvalidSignature;
             if (std.mem.eql(u8, issuer.issuer(), issuer.subject())) return;
+            intermediates_below += 1;
             subject = issuer;
             subject_cert = issuer_cert;
             continue;
@@ -800,7 +802,8 @@ fn verifyChain(
             }
         }
         const issuer = matched orelse return error.InvalidSignature;
-        try subject.verify(issuer, verify_at);
+        try der.verifyIssuance(subject, issuer, verify_at, intermediates_below);
+        if (!std.mem.eql(u8, issuer.issuer(), issuer.subject())) intermediates_below += 1;
         subject = issuer;
         subject_cert = matched_cert.?;
     }
@@ -1122,6 +1125,35 @@ test "signer lookup falls back to trusted bundle when CMS cert set is empty" {
         error.InvalidTsaExtendedKeyUsage,
         verifyTimestampingExtendedKeyUsage(cert_der),
     );
+}
+
+test "TSA chain requires every issuer to be a certificate authority" {
+    const allocator = std.testing.allocator;
+    const verify_at: i64 = 1798000000; // 2026-12-23, inside every certificate's validity.
+    const non_ca_tsa = @embedFile("authenticode/testdata/chain/non-ca-tsa.der");
+
+    var trust: Certificate.Bundle = .empty;
+    defer trust.deinit(allocator);
+    try trust.bytes.appendSlice(allocator, @embedFile("authenticode/testdata/chain/root.der"));
+    try trust.parseCert(allocator, 0, 0);
+
+    try verifyChain(
+        allocator,
+        @embedFile("authenticode/testdata/chain/tsa.der"),
+        @embedFile("authenticode/testdata/chain/intermediate.der"),
+        trust,
+        verify_at,
+    );
+
+    // The leaf's own key usage is correct; only its issuer is not a CA.
+    try verifyTimestampingExtendedKeyUsage(non_ca_tsa);
+    try std.testing.expectError(error.CertificateIssuerNotAuthorized, verifyChain(
+        allocator,
+        non_ca_tsa,
+        @embedFile("authenticode/testdata/chain/non-ca.der"),
+        trust,
+        verify_at,
+    ));
 }
 
 fn writeDerLength(writer: *std.Io.Writer, length: usize) !void {
