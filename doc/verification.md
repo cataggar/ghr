@@ -208,8 +208,15 @@ publishes. Minisign verification additionally needs a caller-supplied key:
      are also accepted: their signed `messageDigest` must hash the outer
      signer signature, and their authenticated `signingTime` supplies the
      validation clock. The TSA certificate is located in the enclosing
-     SignedData and must chain to an existing trusted root and have the
-     timestamping-only extended key usage. A legacy `contentType` may be
+     SignedData and must chain to an existing trusted root. In both
+     timestamp formats, the TSA certificate must be an end-entity
+     certificate with a timestamping-only extended key usage, and its
+     `keyUsage`, when present, must allow signatures. The extended key
+     usage does not have to be marked critical: RFC 3161 requires it,
+     but Microsoft's timestamp service used certificates without the
+     flag for years, and ghr enforces the usage either way. Timestamps
+     on GitHub attestations must still follow the RFC. A legacy
+     `contentType` may be
      absent, as specified by CMS, or `pkcs7-data`, as emitted by
      Authenticode TSAs; other values are rejected. SHA-1
      countersignatures are not accepted. When an RFC 3161 token is

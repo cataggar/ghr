@@ -21,6 +21,22 @@ SHA-256:
 - DLL: `0f93ce18692e0b789c41299d0d2af2b477644fc4b13482bd0680b29289603996`
 - PKCS#7: `a5c7266ebe6b5b5046bd276dbe4376649e6e0c6a5f2afa66381f6df82b067240`
 
+## `vswhere-3.1.1.pkcs7.der`
+
+The `WIN_CERTIFICATE.bCertificate` payload extracted from `vswhere.exe` in
+<https://github.com/microsoft/vswhere/releases/tag/3.1.1>.
+
+Signed by Microsoft Corporation, with an RFC 3161 timestamp of
+2022-11-15T03:01:49Z. The Microsoft Time-Stamp Service certificate has a
+timestamping-only extended key usage that is not marked critical, as reported in
+cataggar/ghr#273. No executable code is included. Extract the payload using the
+Python certificate-table recipe below.
+
+SHA-256:
+
+- EXE: `e4242a785e63507ef4c7bf56cf9801fff26c77024bb8b035bfd4a4edb28dfe23`
+- PKCS#7: `49c5e5dd1d89f7169abcc89a26ef976e75b637f90e2c97469618b3037e858299`
+
 ## `chain/*.der`
 
 Synthetic P-256 certificates for the issuer and key usage checks. They were
@@ -41,10 +57,17 @@ private keys were discarded. Tests verify them at a fixed time.
 | `no-cert-sign.der` | root | CA, `keyUsage` without `keyCertSign` |
 | `no-cert-sign-signer.der` | no-cert-sign | code signing |
 | `tls.der` | root | server authentication only |
+| `legacy-root.der` | itself | CA |
+| `legacy-tsa.der` | legacy-root | time stamping, not critical |
 
 `openssl verify` with `-purpose codesign` or `-purpose timestampsign` accepts
 `signer.der` and `tsa.der`, and rejects `tls.der` and every certificate issued
-by `non-ca`, `too-deep-ca`, or `no-cert-sign`.
+by `non-ca`, `too-deep-ca`, or `no-cert-sign`. It also rejects `legacy-tsa.der`,
+because OpenSSL requires the time stamping usage to be critical.
+
+`legacy-countersignature.der` is a PKCS#9 countersignature `SignerInfo` by
+`legacy-tsa` over the ASCII bytes `ghr test signature`, with a `signingTime` of
+2026-06-01T12:00:00Z.
 
 ## `git-lfs-windows-v3.7.1.pkcs7.der`
 
