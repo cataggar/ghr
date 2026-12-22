@@ -6,10 +6,12 @@ Every job in the gate's ``needs`` must have succeeded, with one exception: the
 macOS test job may instead have been cancelled because GitHub never found a
 runner for it, which happens often (issue #276).
 
-``needs.<job>.result`` is ``cancelled`` both in that case and when a job that
-was already running is cancelled or times out, so this script asks the jobs API
-which one happened. The gate fails unless the API clearly shows that the job
-never got a runner.
+When GitHub gives up on finding a runner, ``needs.<job>.result`` is
+``abandoned``, which GitHub does not document. The jobs API calls the same job
+``cancelled``. A job that is cancelled while it waits, is cancelled while it
+runs, or times out is ``cancelled`` in both. So for either result this script
+asks the jobs API what happened, and the gate fails unless the API clearly shows
+that the job never got a runner.
 
 A rerun must not hide an earlier result for the same commit. If the job got a
 runner in an earlier attempt of this run, the latest such attempt decides: the
@@ -31,6 +33,7 @@ import urllib.request
 LOOKUP_TRIES = 5
 RETRY_SECONDS = 5
 NO_RUNNER = "no runner"
+STOPPED = ("abandoned", "cancelled")
 
 
 def fetch_json(url: str):
@@ -96,9 +99,9 @@ def look_up(name: str, attempt: int, fetch, sleep) -> str | None:
     return None
 
 
-def judge_cancelled(name: str, fetch, sleep) -> tuple[bool, str]:
-    """Decide whether the gate can pass although the job ``name`` was cancelled
-    in this attempt, and say why."""
+def judge_stopped(name: str, fetch, sleep) -> tuple[bool, str]:
+    """Decide whether the gate can pass although the job ``name`` was stopped in
+    this attempt, and say why."""
     current = int(os.environ["GITHUB_RUN_ATTEMPT"])
     for attempt in range(current, 0, -1):
         outcome = look_up(name, attempt, fetch, sleep)
@@ -127,14 +130,14 @@ def main(argv: list[str], fetch=fetch_json, sleep=time.sleep) -> int:
         print(f"{job_id}: {result}")
         if result == "success":
             continue
-        if job_id != macos_id or result != "cancelled":
+        if job_id != macos_id or result not in STOPPED:
             errors.append(f"{job_id}: {result}")
             continue
-        excused, reason = judge_cancelled(macos_name, fetch, sleep)
+        excused, reason = judge_stopped(macos_name, fetch, sleep)
         if excused:
             print(f"::warning title=macOS tests did not run::{macos_name}: {reason}")
         else:
-            errors.append(f"{job_id}: cancelled, and {reason}")
+            errors.append(f"{job_id}: {result}, and {reason}")
 
     for error in errors:
         print(f"::error title=Build & Test::{error}")

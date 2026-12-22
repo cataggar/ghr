@@ -14,7 +14,8 @@ import ci_gate
 MACOS_ID = "native-build-and-test-macos"
 MACOS_NAME = "Native build, unit tests & help (macos-15)"
 
-# From run 51177514703, attempt 2: no runner was ever found.
+# From run 51177514703, attempt 2: no runner was ever found. The jobs API says
+# ``cancelled``, but ``needs`` said ``abandoned``.
 NEVER_STARTED = {
     "name": MACOS_NAME,
     "status": "completed",
@@ -83,9 +84,11 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.urls, [])
 
     def test_passes_when_macos_never_got_a_runner(self):
-        code, out = self.gate("cancelled", page(OTHER_JOB, NEVER_STARTED))
-        self.assertEqual(code, 0)
-        self.assertIn("::warning", out)
+        for result in ("abandoned", "cancelled"):
+            with self.subTest(result):
+                code, out = self.gate(result, page(OTHER_JOB, NEVER_STARTED))
+                self.assertEqual(code, 0)
+                self.assertIn("::warning", out)
         self.assertEqual(
             self.urls,
             [
@@ -108,9 +111,10 @@ class GateTest(unittest.TestCase):
             "steps only": CANCELLED_WHILE_RUNNING | {"runner_id": 0, "runner_name": ""},
         }.items():
             with self.subTest(name):
-                code, out = self.gate("cancelled", page(job))
-                self.assertEqual(code, 1)
-                self.assertIn("it got a runner in attempt 1", out)
+                for result in ("abandoned", "cancelled"):
+                    code, out = self.gate(result, page(job))
+                    self.assertEqual(code, 1)
+                    self.assertIn("it got a runner in attempt 1", out)
 
     def test_fails_when_the_state_cannot_be_determined(self):
         for name, response in {
@@ -166,7 +170,7 @@ class GateTest(unittest.TestCase):
             ("success, failure", (SUCCEEDED, FAILED, none), 1, "attempt 2, and ended as failure"),
         ):
             with self.subTest(name):
-                code, out = self.gate("cancelled", *map(page, jobs))
+                code, out = self.gate("abandoned", *map(page, jobs))
                 self.assertEqual(code, expected)
                 self.assertIn(reason, out)
 
@@ -182,8 +186,8 @@ class GateTest(unittest.TestCase):
                 self.assertIn("could not tell whether it got a runner in attempt 1", out)
 
     def test_fails_when_any_other_job_did_not_succeed(self):
-        for macos in ("success", "cancelled"):
-            for result in ("failure", "cancelled", "skipped"):
+        for macos in ("success", "abandoned"):
+            for result in ("failure", "cancelled", "abandoned", "skipped"):
                 with self.subTest(macos=macos, result=result):
                     code, out = self.gate(
                         macos, page(NEVER_STARTED), native_build_and_test=result
