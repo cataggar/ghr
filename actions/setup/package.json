@@ -16,7 +16,7 @@
     "@sigstore/protobuf-specs": "0.5.2",
     "@sigstore/tuf": "5.0.0",
     "@sigstore/verify": "4.1.2",
-    "semver": "7.8.5",
+    "semver": "7.8.6",
     "undici": "8.12.3",
     "yauzl": "3.4.0"
   },
@@ -28,7 +28,7 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "minimatch": "11.0.3"
+    "minimatch": "11.0.13"
   },
   "engines": {
     "node": "^24.15.0"

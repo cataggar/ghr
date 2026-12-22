@@ -6,4 +6,5 @@
 src/minisign/testdata/**    text eol=lf
 src/sigstore/testdata/**    text eol=lf
 src/authenticode/trust/**   text eol=lf
+src/authenticode/testdata/**/*.der  binary
 src/sigstore/trust/**       text eol=lf
