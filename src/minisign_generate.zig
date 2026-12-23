@@ -618,6 +618,15 @@ fn feedPipe(io: Io, child: *std.process.Child, input: []const u8) !void {
     child.stdin = null;
 }
 
+/// Stop a command and wait for it to end. `Child.kill` alone waits forever for a
+/// command that ignores SIGTERM.
+fn stopProcess(child: *std.process.Child, io: Io) void {
+    if (builtin.os.tag != .windows) {
+        if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+    }
+    child.kill(io);
+}
+
 fn collectProcess(io: Io, environ: *const Environ, argv: []const []const u8, input: []const u8, stdout: []u8, stderr: []u8, stdout_len: *usize) anyerror!std.process.Child.Term {
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -627,7 +636,7 @@ fn collectProcess(io: Io, environ: *const Environ, argv: []const []const u8, inp
         .stderr = .pipe,
         .create_no_window = true,
     });
-    defer child.kill(io);
+    defer stopProcess(&child, io);
     const Event = union(enum) { stdout: anyerror!usize, stderr: anyerror!usize, stdin: anyerror!void };
     var events: [3]Event = undefined;
     var select: Io.Select(Event) = .init(io, &events);
@@ -642,7 +651,18 @@ fn collectProcess(io: Io, environ: *const Environ, argv: []const []const u8, inp
             .stdin => |result| try result,
         }
     }
-    return child.wait(io);
+    var running = child;
+    return child.wait(io) catch |err| {
+        // On POSIX, a canceled wait forgets the process without stopping it, and
+        // closes its pipes.
+        if (child.id == null) {
+            running.stdin = null;
+            running.stdout = null;
+            running.stderr = null;
+            stopProcess(&running, io);
+        }
+        return err;
+    };
 }
 
 fn runGh(_: ?*anyopaque, allocator: Allocator, io: Io, environ: *const Environ, argv: []const []const u8, input: []const u8) anyerror!Result {
@@ -1112,5 +1132,25 @@ test "process runner bounds output and times out even after pipes close" {
     var env: Environ = .init(std.testing.allocator);
     defer env.deinit();
     try std.testing.expectError(error.StreamTooLong, runProcess(std.testing.allocator, std.testing.io, &env, &.{ "/bin/sh", "-c", "while :; do printf '01234567890123456789012345678901'; done" }, "", .fromSeconds(5)));
-    try std.testing.expectError(error.Timeout, runProcess(std.testing.allocator, std.testing.io, &env, &.{ "/bin/sh", "-c", "exec 0<&- 1>&- 2>&-; while :; do :; done" }, "", .fromMilliseconds(50)));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const scripts = [_][]const u8{
+        "echo $$ > \"$0/pid\"; exec 0<&- 1>&- 2>&-; while :; do :; done",
+        "trap '' TERM; echo $$ > \"$0/pid\"; exec 0<&- 1>&- 2>&-; while :; do :; done",
+        "trap '' TERM; echo $$ > \"$0/pid\"; while :; do :; done",
+    };
+    for (scripts) |script| {
+        // A busy machine may need longer to start the shell.
+        const pid_text = for ([_]i64{ 1, 5, 30 }) |seconds| {
+            try std.testing.expectError(error.Timeout, runProcess(std.testing.allocator, std.testing.io, &env, &.{ "/bin/sh", "-c", script, path }, "", .fromSeconds(seconds)));
+            break tmp.dir.readFileAlloc(std.testing.io, "pid", std.testing.allocator, .limited(32)) catch continue;
+        } else return error.TestUnexpectedResult;
+        defer std.testing.allocator.free(pid_text);
+        try tmp.dir.deleteFile(std.testing.io, "pid");
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, "\n"), 10);
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
+    }
 }
