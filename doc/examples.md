@@ -25,6 +25,30 @@ Install several tools in one invocation (shared HTTP client and authentication):
 ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
 ```
 
+Some releases ship several tools. The repository alone installs the default one:
+
+```sh
+ghr install wazig-dev/wazig
+```
+
+Add a tool's name to install that tool's build for your platform:
+
+```sh
+ghr install wazig-dev/wazig/wazigl
+```
+
+A version goes at the end, and each source takes its own:
+
+```sh
+ghr install wazig-dev/wazig@v1.0.0-beta.1 wazig-dev/wazig/wazigl@v1.0.0-beta.1
+```
+
+Each tool has its own ID, so it is replaced and removed separately:
+
+```sh
+ghr uninstall wazig-dev/wazig/wazigl
+```
+
 Install a specific asset by name (exact match or unique substring):
 
 ```sh

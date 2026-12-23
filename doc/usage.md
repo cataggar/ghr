@@ -15,10 +15,10 @@ ghr version [--target]                          Print version or build target an
 ghr -h | --help                                 Print this help and exit
 ```
 
-Each install `<source>` is `owner/repo[@tag]`,
+Each install `<source>` is `owner/repo[@tag]`, `owner/repo/tool[@tag]`,
 `owner/repo/file[@tag]`, a GitHub release-download URL, or a direct URL. GitHub
-sources derive the stable lowercase ID `owner/repo`; direct URLs require
-`?id=<id>`. A quoted query token can set `id`, repeat
+sources derive the stable lowercase ID `owner/repo`, or `owner/repo/tool` for a
+tool selected by name; direct URLs require `?id=<id>`. A quoted query token can set `id`, repeat
 `alias=<source>:<published>`, and set `minisign`. A 56-character
 `RW`/`RU`-prefixed key immediately after a source remains supported.
 Reinstalling an existing ID replaces it transactionally.
@@ -43,6 +43,17 @@ Install a specific version:
 
 ```sh
 ghr install bytecodealliance/wasmtime@v44.0.1
+```
+
+Install one tool from a release that ships several. ghr picks the build for your
+platform:
+
+```sh
+ghr install wazig-dev/wazig/wazigl
+```
+
+```sh
+ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 ```
 
 Install several tools in one invocation (shared HTTP client and authentication):
