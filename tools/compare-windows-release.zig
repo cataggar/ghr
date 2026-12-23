@@ -29,7 +29,8 @@ pub fn main(init: std.process.Init) !u8 {
     const cwd = std.Io.Dir.cwd();
     const published_zip = try cwd.readFileAlloc(init.io, args[1], allocator, max_input_size);
     const rebuilt = try cwd.readFileAlloc(init.io, args[2], allocator, max_input_size);
-    const stripped = try stripPublishedExe(allocator, published_zip);
+    const exe_name = try std.fmt.allocPrint(allocator, "{s}/bin/ghr.exe", .{std.fs.path.stem(args[1])});
+    const stripped = try stripPublishedExe(allocator, published_zip, exe_name);
     try cwd.writeFile(init.io, .{ .sub_path = args[3], .data = stripped });
 
     var stdout_buffer: [4096]u8 = undefined;
@@ -39,8 +40,9 @@ pub fn main(init: std.process.Init) !u8 {
     return if (matches) 0 else 1;
 }
 
-/// Return the only PE file in the release zip, without its signature.
-fn stripPublishedExe(allocator: std.mem.Allocator, zip: []const u8) ![]u8 {
+/// Return the executable `exe_name`, which must be the only PE file in the
+/// release zip, without its signature.
+fn stripPublishedExe(allocator: std.mem.Allocator, zip: []const u8, exe_name: []const u8) ![]u8 {
     var entries: std.array_list.Managed(authenticode.PeEntryResult) = .init(allocator);
     defer {
         for (entries.items) |entry| allocator.free(entry.bytes);
@@ -48,9 +50,17 @@ fn stripPublishedExe(allocator: std.mem.Allocator, zip: []const u8) ![]u8 {
     }
     try authenticode.walkZipPes(allocator, zip, &entries);
     if (entries.items.len != 1) return error.ExpectedOneExecutable;
-    if (!std.mem.eql(u8, std.fs.path.basenameWindows(entries.items[0].name), "ghr.exe"))
-        return error.UnexpectedExecutableName;
-    return (try authenticode.stripAuthenticodeIntoBuffer(allocator, entries.items[0].bytes)).bytes;
+    if (!std.mem.eql(u8, entries.items[0].name, exe_name)) return error.UnexpectedExecutableName;
+
+    const exe = entries.items[0].bytes;
+    const stripped = (try authenticode.stripAuthenticodeIntoBuffer(allocator, exe)).bytes;
+    errdefer allocator.free(stripped);
+    // Stripping drops everything from the certificate table on, and allows a few
+    // bytes of padding after the table. Those would go unnoticed here.
+    const image = try authenticode.parsePe(exe);
+    if (@as(u64, image.cert_table_offset) + image.cert_table_size != exe.len)
+        return error.DataAfterSignature;
+    return stripped;
 }
 
 fn report(w: *std.Io.Writer, stripped: []const u8, rebuilt: []const u8) !bool {
@@ -175,7 +185,7 @@ test "a signed release matches only the executable it was built from" {
     const allocator = std.testing.allocator;
     const zip = try testZip(allocator, &.{ "ghr-1/README.md", "ghr-1/bin/ghr.exe" }, &testSignedExe(1));
     defer allocator.free(zip);
-    const stripped = try stripPublishedExe(allocator, zip);
+    const stripped = try stripPublishedExe(allocator, zip, "ghr-1/bin/ghr.exe");
     defer allocator.free(stripped);
 
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -186,16 +196,17 @@ test "a signed release matches only the executable it was built from" {
     try std.testing.expect(!try report(&out.writer, stripped, &(testExe(1) ++ [_]u8{0})));
 }
 
-test "a release zip must hold exactly one signed ghr.exe" {
+test "a release zip must hold exactly one signed executable, at the expected path" {
     const allocator = std.testing.allocator;
     for ([_]struct { []const []const u8, []const u8, anyerror }{
         .{ &.{"ghr-1/README.md"}, &testSignedExe(1), error.ExpectedOneExecutable },
         .{ &.{ "ghr-1/bin/ghr.exe", "ghr-1/bin/other.exe" }, &testSignedExe(1), error.ExpectedOneExecutable },
-        .{ &.{"ghr-1/bin/other.exe"}, &testSignedExe(1), error.UnexpectedExecutableName },
+        .{ &.{"ghr-1/ghr.exe"}, &testSignedExe(1), error.UnexpectedExecutableName },
         .{ &.{"ghr-1/bin/ghr.exe"}, &testExe(1), error.NotSigned },
+        .{ &.{"ghr-1/bin/ghr.exe"}, &(testSignedExe(1) ++ [_]u8{1}), error.DataAfterSignature },
     }) |case| {
         const zip = try testZip(allocator, case[0], case[1]);
         defer allocator.free(zip);
-        try std.testing.expectError(case[2], stripPublishedExe(allocator, zip));
+        try std.testing.expectError(case[2], stripPublishedExe(allocator, zip, "ghr-1/bin/ghr.exe"));
     }
 }

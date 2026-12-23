@@ -78,8 +78,9 @@ Rebuild the release as described above, then run this from a current checkout:
 $ zig build compare-windows-release -- ghr-0.10.5-windows-x64.zip rebuilt-ghr.exe stripped.exe
 ```
 
-It needs only Zig, and works on any operating system. `stripped.exe` is where it
-writes the published executable without its signature.
+It needs only Zig. Keep the zip's published name, because the step uses it to
+find `ghr.exe` inside. `stripped.exe` is where it writes the published
+executable without its signature.
 
 ## Running the strip locally
 
