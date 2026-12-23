@@ -62,11 +62,12 @@ module or a native build:
 1. The wasm module with that name.
 2. In a release without wasm modules, the asset that best suits the host, if it has
    that name.
-3. The build with that name for the host, selected as strictly as
-   [by tool name](#id-rules). If there are such builds but none suits the host, the
-   install fails and lists them. The exception is a release without wasm modules
-   whose best asset begins with the repository's name, such as
-   `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the same tool, so it is used.
+3. The build with that name for the host. ghr must understand its whole name, as
+   for a [tool name](#id-rules), even when no other asset matches. If there are such
+   builds but none suits the host, the install fails and lists them. The exception
+   is a release without wasm modules whose best asset begins with the repository's
+   name, such as `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the same tool, so
+   it is used.
 
 If nothing has that name, or it is uncertain which build to use, the bare form
 installs all of the wasm modules, or without any, the asset that best suits the

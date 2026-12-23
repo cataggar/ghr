@@ -40,8 +40,9 @@ archive for your platform. Anything else that matches several assets
 prints the candidates.
 
 Like `ghr install`, `ghr download owner/repo` prefers the tool named after the
-repository. If that tool has builds but none for the current OS/arch, it fails
-and lists them.
+repository. If only other platforms have builds of that tool, it usually fails and
+lists them. [Install identifiers](install-identifiers.md#stable-ids-and-replacement)
+has the exact rules.
 
 A 56-char `RW`/`RU`-prefixed base64 token immediately after a spec is
 treated as that spec's minisign public key (overriding the global

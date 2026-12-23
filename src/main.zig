@@ -733,17 +733,19 @@ fn printInstallUsage(w: *Writer) !void {
         \\    ghr install <source> ["?<query>"] [<minisign-pubkey>] [...] [options]
         \\
         \\Each <source> is one of:
-        \\    owner/repo[@tag]              Auto-pick the best asset for this platform
+        \\    owner/repo[@tag]              Install the default tool for this platform
         \\    owner/repo/tool[@tag]         Install one tool's build for this platform
         \\    owner/repo/file[@tag]         Install a specific asset by name
         \\    https://github.com/.../download/<tag>/<file>
         \\                                  A GitHub release download URL
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
         \\
-        \\A bare owner/repo prefers the tool named after the repository, whether it
-        \\is a wasm tool or a native build. If that tool has builds but none for this
-        \\platform, the install fails and lists them. If no tool has that name, it
-        \\installs every wasm tool, or without any, the best asset for this platform.
+        \\The default is the tool named after the repository, whether it is a wasm
+        \\tool or a native build. If only other platforms have builds of it, the
+        \\install fails and lists them, unless the best asset for this platform has a
+        \\name that begins with the repository's. If no tool has that name, or it is
+        \\uncertain which build to use, the default is every wasm tool, or without
+        \\any, the best asset for this platform.
         \\
         \\An install id is the stable name used by list and uninstall. GitHub
         \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a

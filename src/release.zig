@@ -1146,7 +1146,7 @@ fn defaultWasmModules(
 }
 
 const BuildOs = enum { linux, macos, windows, other };
-const BuildArch = enum { x86_64, aarch64, x86, other, any };
+const BuildArch = enum { x86_64, aarch64, x86, riscv64, other, any };
 
 /// What a word in an asset name says about the build.
 const PlatformWord = struct {
@@ -1203,7 +1203,8 @@ const platform_words = [_]PlatformWord{
     .{ .text = "386", .arch = .x86 },
     .{ .text = "ia32", .arch = .x86 },
     .{ .text = "arm", .arch = .other },
-    .{ .text = "riscv64gc", .arch = .other },
+    .{ .text = "riscv64gc", .arch = .riscv64 },
+    .{ .text = "riscv64", .arch = .riscv64 },
     .{ .text = "wasm32", .arch = .other },
     .{ .text = "wasm64", .arch = .other },
     .{ .text = "universal", .arch = .any },
@@ -1222,12 +1223,12 @@ const platform_words = [_]PlatformWord{
     .{ .text = "win32", .os = .windows, .arch = .x86, .weak_arch = true },
     .{ .text = "gnu", .libc = .gnu },
     .{ .text = "glibc", .libc = .gnu },
-    .{ .text = "gnueabi", .libc = .gnu },
-    .{ .text = "gnueabihf", .libc = .gnu },
+    .{ .text = "gnueabi", .arch = .other, .libc = .gnu },
+    .{ .text = "gnueabihf", .arch = .other, .libc = .gnu },
     .{ .text = "manylinux", .libc = .gnu },
     .{ .text = "musl", .libc = .musl },
-    .{ .text = "musleabi", .libc = .musl },
-    .{ .text = "musleabihf", .libc = .musl },
+    .{ .text = "musleabi", .arch = .other, .libc = .musl },
+    .{ .text = "musleabihf", .arch = .other, .libc = .musl },
     .{ .text = "musllinux", .libc = .musl },
     .{ .text = "unknown" },
     .{ .text = "pc" },
@@ -1728,8 +1729,7 @@ fn preferRepoBuild(
         .tool => |a| return .{ .build = a },
         .no_platform_build => |builds| {
             // `eza.exe_x86_64-pc-windows-gnu.zip` is also eza, in another spelling.
-            const same_tool = usual == .pick and beginsWithWord(usual.pick.name, repo);
-            if (!same_tool) return .{ .no_platform_build = builds };
+            if (usual != .pick or !mayBeNamedAfter(usual.pick.name, repo)) return .{ .no_platform_build = builds };
         },
         .asset, .none, .ambiguous => {},
     }
@@ -1741,10 +1741,28 @@ fn preferRepoBuild(
 /// True when the asset contains the tool named after the repository. A version may
 /// follow the name directly, as in `tinygo0.45.0.linux-amd64.tar.gz`.
 fn assetIsNamedAfter(asset_name: []const u8, repo: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(assetStem(asset_name), repo)) return true;
-    const tool = assetToolName(asset_name);
-    if (!std.ascii.startsWithIgnoreCase(tool, repo)) return false;
-    return tool.len == repo.len or startsWithVersion(tool[repo.len..]);
+    if (afterName(assetStem(asset_name), repo)) |rest| if (rest.len == 0) return true;
+    const rest = afterName(assetToolName(asset_name), repo) orelse return false;
+    return rest.len == 0 or startsWithVersion(rest);
+}
+
+/// True when the asset's name begins with the repository's name as a whole word,
+/// so `csv2json` does not begin with `csv`.
+fn mayBeNamedAfter(asset_name: []const u8, repo: []const u8) bool {
+    const rest = afterName(asset_name, repo) orelse return false;
+    return rest.len == 0 or !std.ascii.isAlphanumeric(rest[0]) or startsWithVersion(rest);
+}
+
+/// The rest of `text` after `name`, or null when it does not begin with that name.
+/// Case and the choice of separator do not matter, so `Rancher.Desktop-1.25.0`
+/// begins with `rancher-desktop`.
+fn afterName(text: []const u8, name: []const u8) ?[]const u8 {
+    if (text.len < name.len) return null;
+    for (text[0..name.len], name) |a, b| {
+        const both_separate = std.mem.indexOfScalar(u8, "-_.", a) != null and std.mem.indexOfScalar(u8, "-_.", b) != null;
+        if (!both_separate and std.ascii.toLower(a) != std.ascii.toLower(b)) return null;
+    }
+    return text[name.len..];
 }
 
 /// Resolve the asset `ghr download owner/repo` fetches: what a bare install
@@ -3552,7 +3570,7 @@ fn selectToolForKeywords(
 /// list or an SBOM does.
 fn describesBuilds(name: []const u8) bool {
     if (isChecksumFile(name)) return true;
-    for ([_][]const u8{ ".txt", ".json", ".jsonl", ".xml", ".sbom", ".spdx", ".yml", ".yaml", ".md" }) |suffix| {
+    for ([_][]const u8{ ".txt", ".json", ".jsonl", ".xml", ".sbom", ".spdx", ".yml", ".yaml", ".md", ".b3", ".proof", ".minisig2" }) |suffix| {
         if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
     }
     return false;
@@ -3561,6 +3579,7 @@ fn describesBuilds(name: []const u8) bool {
 /// True when `description` mentions the host's operating system.
 fn mentionsSystem(description: []const u8, plat_os: []const []const u8) bool {
     if (containsAnyBounded(description, plat_os)) return true;
+    if (namesHost(plat_os, "macos") and containsTokenIgnoreCase(description, "mac")) return true;
     return namesHost(plat_os, "linux") and
         (containsAnyBounded(description, &linux_distros) or classifyAssetLibc(description) != .none);
 }
@@ -3609,6 +3628,8 @@ const Build = struct {
             .aarch64
         else if (namesHost(plat.arch, "i386"))
             .x86
+        else if (namesHost(plat.arch, "riscv64"))
+            .riscv64
         else
             return null;
         if (self.os != host_os) return null;
@@ -3747,10 +3768,19 @@ fn versionLen(text: []const u8) ?usize {
     if (!startsWithVersion(text)) return null;
     for (text, 0..) |c, end| switch (c) {
         '-', '_' => if (!startsWithPrerelease(text[end + 1 ..])) return end,
-        '.' => if (platformWord(text[end + 1 ..]) != null) return end,
+        '.' => if (platformWord(text[end + 1 ..]) != null or startsWithVariant(text[end + 1 ..])) return end,
         else => {},
     };
     return text.len;
+}
+
+/// True when `text` starts with a word that names a variant of a build, so that
+/// `1.2.3.symbols` is not taken for a version.
+fn startsWithVariant(text: []const u8) bool {
+    for ([_][]const u8{ "debug", "dbg", "symbols", "src", "source", "sources", "sbom" }) |word| {
+        if (beginsWithWord(text, word)) return true;
+    }
+    return false;
 }
 
 fn startsWithPrerelease(text: []const u8) bool {
@@ -6049,7 +6079,10 @@ test "bare sources prefer the tool named after the repository" {
         .{ .assets = &.{ "foo-1.0.wasm", "foo-1.0.wasm.ghr", "foo-1.0-arm64-macos.zip" }, .expected = .{ .modules = &.{"foo-1.0.wasm"} } },
         .{ .assets = &.{ "foo-arm64-macos.zip", "foo-x64-linux.zip", "bar.wasm" }, .expected = .{ .pick = "foo-arm64-macos.zip" } },
         .{ .repo = "fnm", .plat = t_linux_arm64, .assets = &.{ "fnm-linux.zip", "fnm-macos.zip" }, .expected = .{ .pick = "fnm-linux.zip" } },
-        .{ .repo = "tinygo", .assets = &.{ "tinygo0.45.0.darwin-arm64.tar.gz", "tinygo_0.45.0_arm64.deb" }, .expected = .{ .pick = "tinygo0.45.0.darwin-arm64.tar.gz" } },
+        .{ .repo = "tinygo", .plat = t_linux_arm64, .assets = &.{ "tinygo0.45.0.linux-arm64.tar.gz", "tinygo_0.45.0_arm64.deb" }, .expected = .{ .pick = "tinygo0.45.0.linux-arm64.tar.gz" } },
+        .{ .repo = "rancher-desktop", .assets = &.{
+            "Rancher.Desktop-1.25.0-mac.aarch64.zip", "Rancher.Desktop-1.25.0-mac.x86_64.zip", "rancher-desktop-linux-v1.25.0.zip",
+        }, .expected = .{ .pick = "Rancher.Desktop-1.25.0-mac.aarch64.zip" } },
         // Another tool would be the usual default: wasm tools, or a platform pick.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-arm64-macos.zip" }, .expected = .{ .build = "foo-arm64-macos.zip" } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "baz.wasm", "baz.wasm.ghr", "foo-arm64-macos.zip" }, .expected = .{ .build = "foo-arm64-macos.zip" } },
@@ -6063,6 +6096,11 @@ test "bare sources prefer the tool named after the repository" {
         .{ .repo = "eza", .plat = t_windows_x64, .assets = &.{
             "eza.exe_x86_64-pc-windows-gnu.zip", "eza_x86_64-unknown-linux-gnu.zip", "man-0.23.5.tar.gz",
         }, .expected = .{ .pick = "eza.exe_x86_64-pc-windows-gnu.zip" } },
+        .{ .repo = "csv", .plat = t_linux_x64, .assets = &.{ "csv-x64-windows.zip", "csv2json-x64-linux.zip" }, .expected = .{ .no_platform_build = &.{"csv-x64-windows.zip"} } },
+        .{ .plat = t_linux_x64, .assets = &.{ "foo-linux-gnueabihf.tar.gz", "bar-linux-x64.tar.gz" }, .expected = .{ .no_platform_build = &.{"foo-linux-gnueabihf.tar.gz"} } },
+        .{ .repo = "wasi-sdk", .plat = .{ .os = t_linux_x64.os, .arch = &.{ "riscv64gc", "riscv64" }, .libc = .gnu }, .assets = &.{
+            "libclang_rt-35.0+m.tar.gz", "wasi-sdk-35.0-riscv64-linux.tar.gz", "wasi-sdk-35.0-x86_64-linux.tar.gz",
+        }, .expected = .{ .build = "wasi-sdk-35.0-riscv64-linux.tar.gz" } },
         .{ .assets = &.{ "foo-lite.wasm", "foo-lite.wasm.ghr", "foo-x64-linux.zip" }, .expected = .{ .no_platform_build = &.{"foo-x64-linux.zip"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x86_64-linux-gnu.zip" }, .plat = t_linux_musl, .expected = .{ .no_platform_build = &.{"foo-x86_64-linux-gnu.zip"} } },
         // Uncertain: a variant, two versions, a name without a platform, and a
@@ -6071,10 +6109,13 @@ test "bare sources prefer the tool named after the repository" {
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-1.0-arm64-macos.zip", "foo-2.0-arm64-macos.zip" }, .expected = .{ .modules = &.{"bar.wasm"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo" }, .expected = .{ .modules = &.{"bar.wasm"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip", "foo-macos.dmg" }, .expected = .{ .modules = &.{"bar.wasm"} } },
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip", "foo-mac-arm64.dmg" }, .expected = .{ .modules = &.{"bar.wasm"} } },
+        .{ .assets = &.{ "bar-arm64-macos.zip", "foo-arm64-macos-1.2.3.symbols.zip" }, .expected = .{ .pick = "bar-arm64-macos.zip" } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-linux", "foo-linux.arm64.rpm" }, .plat = t_linux_arm64, .expected = .{ .modules = &.{"bar.wasm"} } },
         // Files that mention this system but only describe builds.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.sha256" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.sha256.txt" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.minisig2" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos-sbom.xml" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
     };
     for (cases) |case| {

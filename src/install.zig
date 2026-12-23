@@ -7419,6 +7419,14 @@ test "a tool selected by name gets its own id unless its repository id already h
 }
 
 test "a bare source and the repository's tool name install one native build under one id" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos, .windows => {},
+        else => return error.SkipZigTest,
+    }
+    switch (builtin.target.cpu.arch) {
+        .x86_64, .aarch64 => {},
+        else => return error.SkipZigTest,
+    }
     var store = try TestStore.init();
     defer store.deinit();
     const ctx = store.ctx();
