@@ -741,11 +741,14 @@ fn printInstallUsage(w: *Writer) !void {
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
         \\
         \\The default is the tool named after the repository, whether it is a wasm
-        \\tool or a native build. If only other platforms have builds of it, the
-        \\install fails and lists them, unless the best asset for this platform has a
-        \\name that begins with the repository's. If no tool has that name, or it is
-        \\uncertain which build to use, the default is every wasm tool, or without
-        \\any, the best asset for this platform.
+        \\tool or a native build. If no tool has that name, or it is uncertain which
+        \\build to use, the default is every wasm tool, or without any, the best
+        \\asset for this platform.
+        \\
+        \\If only other platforms have builds of the tool named after the repository,
+        \\the install fails and lists them. A release without wasm tools can still
+        \\install its best asset for this platform when that begins with the
+        \\repository's name as a whole word.
         \\
         \\An install id is the stable name used by list and uninstall. GitHub
         \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a

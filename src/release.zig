@@ -3570,7 +3570,7 @@ fn selectToolForKeywords(
 /// list or an SBOM does.
 fn describesBuilds(name: []const u8) bool {
     if (isChecksumFile(name)) return true;
-    for ([_][]const u8{ ".txt", ".json", ".jsonl", ".xml", ".sbom", ".spdx", ".yml", ".yaml", ".md", ".b3", ".proof", ".minisig2" }) |suffix| {
+    for ([_][]const u8{ ".txt", ".json", ".jsonl", ".xml", ".sbom", ".spdx", ".yml", ".yaml", ".md", ".b2", ".b3", ".proof", ".minisig2" }) |suffix| {
         if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
     }
     return false;
@@ -3775,9 +3775,10 @@ fn versionLen(text: []const u8) ?usize {
 }
 
 /// True when `text` starts with a word that names a variant of a build, so that
-/// `1.2.3.symbols` is not taken for a version.
+/// `1.2.3.symbols` is not taken for a version. Other words can belong to one, as in
+/// binaryen's `version_134.a`.
 fn startsWithVariant(text: []const u8) bool {
-    for ([_][]const u8{ "debug", "dbg", "symbols", "src", "source", "sources", "sbom" }) |word| {
+    for ([_][]const u8{ "debug", "dbg", "pdb", "symbols", "src", "source", "sources", "sbom" }) |word| {
         if (beginsWithWord(text, word)) return true;
     }
     return false;

@@ -66,8 +66,8 @@ module or a native build:
    for a [tool name](#id-rules), even when no other asset matches. If there are such
    builds but none suits the host, the install fails and lists them. The exception
    is a release without wasm modules whose best asset begins with the repository's
-   name, such as `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the same tool, so
-   it is used.
+   name as a whole word, such as `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the
+   same tool, so it is used.
 
 If nothing has that name, or it is uncertain which build to use, the bare form
 installs all of the wasm modules, or without any, the asset that best suits the
