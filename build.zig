@@ -84,6 +84,29 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(shim_tests).step);
     compile_tests_step.dependOn(&shim_tests.step);
 
+    // The Reproducibility workflow runs this on published releases. It runs on
+    // the host, whatever -Dtarget says.
+    const compare_mod = b.createModule(.{
+        .root_source_file = b.path("tools/compare-windows-release.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+        .imports = &.{.{
+            .name = "authenticode",
+            .module = b.createModule(.{ .root_source_file = b.path("src/authenticode.zig") }),
+        }},
+    });
+    const run_compare = b.addRunArtifact(b.addExecutable(.{
+        .name = "compare-windows-release",
+        .root_module = compare_mod,
+    }));
+    run_compare.addPassthruArgs();
+    run_compare.has_side_effects = true;
+    b.step(
+        "compare-windows-release",
+        "Compare a published Windows zip with a rebuilt ghr.exe",
+    ).dependOn(&run_compare.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compare_mod })).step);
+
     const help_cases = [_]struct {
         args: []const []const u8,
         usage: []const u8,
