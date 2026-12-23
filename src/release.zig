@@ -5208,7 +5208,7 @@ test "findChecksumAsset matches archive-stem sidecar and ignores sibling sidecar
     try std.testing.expect(findChecksumAsset(&partial_assets, "app-x86_64-unknown-linux-gnu.tar.gz") == null);
 }
 
-fn writeSingleEntryStoredZip(
+pub fn writeSingleEntryStoredZip(
     allocator: std.mem.Allocator,
     entry_name: []const u8,
     payload: []const u8,

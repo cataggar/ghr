@@ -43,7 +43,8 @@ the global `--minisign <pubkey>` default for that single spec).
 Recognised archive formats: `.zip`, `.tar.gz`, `.tgz`, `.tar.xz`,
 `.txz`, `.tar.zst`, `.tzst`, `.wasm.gz`, `.wasm.xz`, and `.wasm.zst`. Format is detected from the filename.
 When `--extract` is used the archive is deleted after extraction unless
-`--keep-archive` (or `-o`) is set.
+`--keep-archive` (or `-o`) is set. Extraction fails when an entry's path goes
+through a symlink that is already in `<dir>`.
 
 Multi-spec invocations share a single HTTP client + auth context, so
 adding more specs costs little beyond the per-asset bytes. `-o` and

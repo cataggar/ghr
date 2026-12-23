@@ -8277,7 +8277,7 @@ test "executable symlink aliases survive tar extraction before discovery" {
     defer file.close(io);
     var extracted = try tmp.dir.openDir(io, "extracted", .{ .iterate = true });
     defer extracted.close(io);
-    try archive.extractTarGz(io, extracted, &file, 0);
+    try archive.extractTarGz(std.testing.allocator, io, extracted, &file, 0);
     try tScanSymlinkFixture(t_alloc, extracted);
     var buf: [Dir.max_path_bytes]u8 = undefined;
     const len = try extracted.readLink(io, "bin/alias", &buf);
