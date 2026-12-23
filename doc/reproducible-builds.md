@@ -75,7 +75,7 @@ or the Windows stripped-signed comparison.
 Rebuild the release as described above, then run this from a current checkout:
 
 ```
-$ zig build compare-windows-release -- ghr-0.10.5-windows-x64.zip rebuilt-ghr.exe stripped.exe
+$ zig build compare-windows-release -- ghr-0.11.0-windows-x64.zip rebuilt-ghr.exe stripped.exe
 ```
 
 It needs only Zig. Keep the zip's published name, because the step uses it to
