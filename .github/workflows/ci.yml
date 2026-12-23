@@ -484,6 +484,44 @@ jobs:
             '?id=smoke/rg-14-1-0&alias=rg:rg-14-1-0'
           rg-14-1-0 --version | grep -F 'ripgrep 14.1.0'
 
+      - name: Precompile a wasm tool and run it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/ghr-wasm"
+          mkdir -p "$base/bin"
+          native() { if [[ "$RUNNER_OS" == Windows ]]; then cygpath -aw "$1"; else echo "$1"; fi; }
+          export GHR_TOOL_DIR="$(native "$base/tools")" GHR_BIN_DIR="$(native "$base/bin")" GHR_CACHE_DIR="$(native "$base/cache")"
+          export PATH="$(cd "$base/bin" && pwd):$PATH"
+          copies() { find "$base/tools" -name '*.cwasm'; }
+          runs() { test "$(wazig version | tr -d '\r')" = 1.0.0-beta.1; }
+
+          ghr install bytecodealliance/wasmtime@v52.0.0 wazig-dev/wazig@v1.0.0-beta.1 | tee "$base/log"
+          grep -F 'precompiled wazig (' "$base/log"
+          first="$(copies)"
+          test "$(wc -l <<< "$first")" -eq 1
+
+          # The launcher must look for the copy that the installer made.
+          runs
+          test "$(copies)" = "$first"
+
+          # It must run that copy: with the copy emptied, only the module works.
+          : > "$first"
+          if runs; then
+            echo "error: the precompiled copy was not used" >&2
+            exit 1
+          fi
+          GHR_PRECOMPILE=0 runs
+
+          # Another Wasmtime needs another copy, which replaces the first.
+          ghr install bytecodealliance/wasmtime@v50.0.1
+          runs
+          second="$(copies)"
+          test "$(wc -l <<< "$second")" -eq 1
+          test "$second" != "$first"
+
   action-install-smoke-macos:
     # Optional, like setup-action-native-macos.
     name: action-install smoke (macos-latest)

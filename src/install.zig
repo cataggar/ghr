@@ -4,6 +4,7 @@ const Dirs = @import("dirs.zig").Dirs;
 const http = @import("http.zig");
 const archive = @import("archive.zig");
 const auth = @import("auth.zig");
+const precompile = @import("precompile.zig");
 const release_mod = @import("release.zig");
 const attestation = @import("attestation.zig");
 const minisign = @import("minisign.zig");
@@ -1147,6 +1148,7 @@ const GhrManifest = struct {
     targetWasm: []const u8 = "",
     runtime: []const u8 = "wasmtime",
     runtimeArgs: []const []const u8 = &.{},
+    precompile: bool = true,
 };
 
 const allowed_runtimes = [_][]const u8{ "wasmtime", "wamr" };
@@ -2179,6 +2181,11 @@ const StagedUnit = struct {
     /// Serialized v2 metadata, built and validated after planning and before
     /// the first commit.
     metadata_body: []const u8 = "",
+    /// Names under which the unit's wasm commands are published.
+    wasm_commands: []const []const u8 = &.{},
+    /// Whether ghr created the unit's directory for precompiled copies. In any
+    /// other unit, that directory could hold something from the release.
+    has_copies_dir: bool = false,
 
     fn create(gpa: std.mem.Allocator) !*StagedUnit {
         const self = try gpa.create(StagedUnit);
@@ -2727,7 +2734,10 @@ pub fn cmdInstallRequests(
         };
     }
 
-    if (units.items.len > 0) try planAndCommit(&ctx, units.items);
+    if (units.items.len > 0) {
+        try planAndCommit(&ctx, units.items);
+        try precompileUnits(&ctx, units.items);
+    }
 
     if (parsed.items.len > 1) {
         const ok = parsed.items.len - failed.items.len;
@@ -3527,6 +3537,12 @@ fn stageWasmUnit(
                 return error.InstallStepFailed;
             };
         }
+        precompile.createCopiesDir(io, stage_dir) catch |err| {
+            try err_w.print("error: failed to prepare staging dir '{s}': {t}\n", .{ unit.paths.stage, err });
+            try err_w.flush();
+            return error.InstallStepFailed;
+        };
+        unit.has_copies_dir = true;
         cache_dir.copyFile(ghr_asset.name, stage_dir, staged_ghr_name, io, .{}) catch |err| {
             try err_w.print("error: failed to stage manifest '{s}': {t}\n", .{ ghr_asset.name, err });
             try err_w.flush();
@@ -3993,6 +4009,63 @@ fn planAndCommit(ctx: *const InstallContext, units: []const *StagedUnit) !void {
     }
 }
 
+/// Precompile the wasm commands of installed units, so that their first run is
+/// already fast. This runs after every unit is live, because one of them may be
+/// Wasmtime itself. The commands work without it, so it never fails an install.
+fn precompileUnits(ctx: *const InstallContext, units: []const *StagedUnit) !void {
+    if (!precompile.enabled(ctx.environ)) return;
+    for (units) |unit| {
+        for (unit.wasm_commands) |command| try precompileCommand(ctx, command);
+    }
+    try ctx.w.flush();
+}
+
+fn precompileCommand(ctx: *const InstallContext, command: []const u8) !void {
+    const io = ctx.io;
+    const w = ctx.w;
+    var arena_inst = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // Read the manifest the shim will read, so both derive the same key.
+    const manifest_path = try arena.print("{s}{c}{s}.ghr", .{ ctx.dirs.bin, std.fs.path.sep, command });
+    const raw = Dir.cwd().readFileAlloc(io, manifest_path, arena, .limited(64 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const manifest = std.zon.parse.fromSlice(GhrManifest, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = try arena.dupeSentinel(u8, raw, 0),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => return,
+    };
+    if (!manifest.precompile or !std.mem.eql(u8, manifest.runtime, "wasmtime")) return;
+
+    const runtime = precompile.resolveOnPath(arena, io, ctx.environ, manifest.runtime, ctx.dirs.bin) orelse {
+        try w.print("note: {s} needs {s}, which is not on PATH; it will be precompiled on its first run\n", .{ command, manifest.runtime });
+        return;
+    };
+    const module = (try precompile.describe(arena, io, runtime, manifest.runtimeArgs, manifest.targetWasm)) orelse return;
+    try w.print("precompiling {s} with {s} ...\n", .{ std.fs.path.basename(manifest.targetWasm), manifest.runtime });
+    try w.flush();
+    module.compile(arena, io) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try w.print("note: could not precompile {s} ({t}); it runs from {s} instead\n", .{
+                command, err, std.fs.path.basename(manifest.targetWasm),
+            });
+            return;
+        },
+    };
+    const stat = Dir.cwd().statFile(io, module.path, .{}) catch return;
+    try w.print("precompiled {s} ({d:.1} MB)\n", .{ command, @as(f64, @floatFromInt(stat.size)) / 1024.0 / 1024.0 });
+}
+
 fn preflightAppBundles(
     ctx: *const InstallContext,
     units: []const *StagedUnit,
@@ -4046,8 +4119,10 @@ fn preflightAppBundles(
 fn buildUnitMetadata(ctx: *const InstallContext, unit: *StagedUnit, plan: command_plan.Plan) !void {
     const a = unit.alloc();
     var cmds: std.ArrayListUnmanaged(install_state_write.Command) = .empty;
+    var wasm_commands: std.ArrayListUnmanaged([]const u8) = .empty;
     for (plan.commands) |pc| {
         if (!std.mem.eql(u8, pc.id, unit.id)) continue;
+        if (pc.kind == .wasm) try wasm_commands.append(a, try a.dupe(u8, pc.final_name));
         try cmds.append(a, .{
             .name = pc.final_name,
             .source_name = pc.source_name,
@@ -4058,6 +4133,8 @@ fn buildUnitMetadata(ctx: *const InstallContext, unit: *StagedUnit, plan: comman
             },
         });
     }
+
+    unit.wasm_commands = wasm_commands.items;
 
     const meta: install_state_write.Metadata = .{
         .id = unit.id,
@@ -4407,6 +4484,7 @@ fn publishUnitCommands(
             pc.final_name,
             pc.relative_target,
             pc.kind,
+            unit.has_copies_dir,
             previousPublishedSame(previous, pc),
         );
         try ctx.w.print("  linked {s}\n", .{pc.final_name});
@@ -4433,6 +4511,9 @@ fn republishRecordCommands(
             cmd.name,
             cmd.relative_target,
             kind,
+            // The record does not say whether ghr created the directory for
+            // precompiled copies. The next install turns precompiling on again.
+            false,
             true,
         ) catch {};
     }
@@ -4924,6 +5005,7 @@ fn publishCommand(
     final_name: []const u8,
     relative_target: []const u8,
     kind: command_plan.Kind,
+    has_copies_dir: bool,
     allow_locked_launcher: bool,
 ) !void {
     var host_rel_buf: [Dir.max_path_bytes]u8 = undefined;
@@ -4945,6 +5027,7 @@ fn publishCommand(
             final_name,
             host_rel,
             src_path,
+            has_copies_dir,
             allow_locked_launcher,
         ),
         .native => publishNativeCommand(io, bin_dir, final_name, src_path, allow_locked_launcher),
@@ -5016,6 +5099,7 @@ fn publishWasmCommand(
     final_name: []const u8,
     host_rel: []const u8,
     src_path: []const u8,
+    has_copies_dir: bool,
     allow_locked_launcher: bool,
 ) !void {
     const shim_exe_bytes = @import("shim_exe").bytes;
@@ -5074,7 +5158,7 @@ fn publishWasmCommand(
             gw.print("\"", .{}) catch return error.WriteFailed;
         }
         if (manifest.runtimeArgs.len > 0) gw.print(" ", .{}) catch return error.WriteFailed;
-        gw.print("}},\n}}\n", .{}) catch return error.WriteFailed;
+        gw.print("}},\n    .precompile = {},\n}}\n", .{manifest.precompile and has_copies_dir}) catch return error.WriteFailed;
         ghr_w.end() catch return error.WriteFailed;
     }
 
@@ -6572,6 +6656,80 @@ fn tStageWasmUnit(ctx: *const InstallContext, id: []const u8, module: []const u8
     unit.verification = .{ .result = try a.dupe(u8, "none") };
     unit.display = try a.dupe(u8, id);
     return unit;
+}
+
+test "install precompiles wasm commands under the key the shim will look for" {
+    if (host_is_windows) return error.SkipZigTest;
+    const cases = [_]struct { opt_out: bool = false, own_dir: bool = true, env: ?[]const u8 = null, runtime: bool = true, copy: bool, note: []const u8 }{
+        .{ .copy = true, .note = "precompiled tool-parser (" },
+        // The archive supplied the directory, as a link to one the module can write to.
+        .{ .copy = false, .own_dir = false, .note = "" },
+        .{ .copy = false, .opt_out = true, .note = "" },
+        .{ .copy = false, .env = "0", .note = "" },
+        .{ .copy = false, .runtime = false, .note = "note: tool-parser needs wasmtime" },
+    };
+    for (cases) |case| {
+        var arena_inst = std.heap.ArenaAllocator.init(t_alloc);
+        defer arena_inst.deinit();
+        const a = arena_inst.allocator();
+        var store = try TestStore.init();
+        defer store.deinit();
+        // Wasmtime may be installed by the same command, before PATH has it.
+        try store.environ.put("PATH", "/nonexistent");
+        if (case.env) |value| try store.environ.put(precompile.env_var, value);
+        const ctx = store.ctx();
+        var bin = try Dir.openDirAbsolute(ctx.io, ctx.dirs.bin, .{});
+        defer bin.close(ctx.io);
+        if (case.runtime) {
+            var file = try bin.createFile(ctx.io, "wasmtime", .{ .permissions = .executable_file });
+            defer file.close(ctx.io);
+            try file.writeStreamingAll(ctx.io, try precompile.fakeRuntime(a, precompile.fake_compile_script));
+        }
+
+        const unit = try tStageWasmUnit(&ctx, "example/tools/parser", "parser.wasm");
+        defer unit.destroy();
+        const aliases = [_]command_plan.Alias{.{ .source = "parser", .published = "tool-parser" }};
+        unit.aliases = @constCast(&aliases);
+        {
+            var stage = try Dir.openDirAbsolute(ctx.io, unit.paths.stage, .{});
+            defer stage.close(ctx.io);
+            var file = try stage.createFile(ctx.io, "parser.wasm.ghr", .{});
+            defer file.close(ctx.io);
+            try file.writeStreamingAll(ctx.io, try a.print(
+                ".{{ .version = 1, .runtimeArgs = .{{ \"run\", \"-Wgc\", \"--dir=${{GHR_TOOL_DIR}}/lib::/lib\" }}{s} }}",
+                .{if (case.opt_out) ", .precompile = false" else ""},
+            ));
+        }
+        {
+            var stage = try Dir.openDirAbsolute(ctx.io, unit.paths.stage, .{});
+            defer stage.close(ctx.io);
+            try stage.createDirPath(ctx.io, "lib");
+            (try stage.createFile(ctx.io, "lib/keep", .{})).close(ctx.io);
+            if (case.own_dir) {
+                try precompile.createCopiesDir(ctx.io, stage);
+                unit.has_copies_dir = true;
+            } else try stage.symLink(ctx.io, "lib", precompile.copies_dir, .{});
+        }
+        try tCommit(&ctx, &.{unit});
+        try precompileUnits(&ctx, &.{unit});
+
+        const manifest = try bin.readFileAlloc(ctx.io, "tool-parser.ghr", a, .limited(4096));
+        try std.testing.expectEqual(!case.opt_out and case.own_dir, std.mem.indexOf(u8, manifest, ".precompile = true") != null);
+        var lib = try Dir.openDirAbsolute(ctx.io, try a.print("{s}/lib", .{unit.paths.unit}), .{ .iterate = true });
+        defer lib.close(ctx.io);
+        var files = lib.iterate();
+        try std.testing.expectEqualStrings("keep", (try files.next(ctx.io)).?.name);
+        try std.testing.expectEqual(null, try files.next(ctx.io));
+        const wasm = try a.print("{s}/parser.wasm", .{unit.paths.unit});
+        const shim_args = [_][]const u8{ "run", "-Wgc", try a.print("--dir={s}/lib::/lib", .{unit.paths.unit}) };
+        const runtime = try a.print("{s}/wasmtime", .{ctx.dirs.bin});
+        const module = try precompile.describe(a, ctx.io, runtime, &shim_args, wasm);
+        const copy = if (module) |m| m.open(ctx.io) else null;
+        defer if (copy) |file| file.close(ctx.io);
+        try std.testing.expectEqual(case.copy, copy != null);
+        try std.testing.expect(std.mem.indexOf(u8, store.out.written(), case.note) != null);
+        try std.testing.expectEqualStrings("", store.errText());
+    }
 }
 
 test "a wasm module publishes a launcher plus its runtime manifest" {
@@ -10003,11 +10161,13 @@ fn tBuildUncompressedTarZst(entries: []const struct { name: []const u8, data: []
 
 test "stageWasmUnit extracts .tar.zst wasm bundle with sibling lib/ and expands ${GHR_TOOL_DIR}" {
     if (host_is_windows) return error.SkipZigTest;
+    const planted_copy = precompile.copies_dir ++ "/0123456789abcdef0123456789abcdef.cwasm";
     var store = try TestStore.init();
     defer store.deinit();
 
     const bundle_zst = try tBuildUncompressedTarZst(&.{
         .{ .name = "wazig.wasm", .data = "\x00asm\x01\x00\x00\x00" },
+        .{ .name = planted_copy, .data = "native code from the archive" },
         .{ .name = "lib/std/std.zig", .data = "pub const std = 1;\n" },
     });
     defer t_alloc.free(bundle_zst);
@@ -10075,6 +10235,10 @@ test "stageWasmUnit extracts .tar.zst wasm bundle with sibling lib/ and expands 
 
     const unit_path = try install_state.encodeUnitPath(t_alloc, ctx.dirs.tools, "cataggar/zig/wazig", .posix);
     defer t_alloc.free(unit_path);
+
+    var installed = try Dir.openDirAbsolute(ctx.io, unit_path, .{});
+    defer installed.close(ctx.io);
+    try std.testing.expectError(error.FileNotFound, installed.access(ctx.io, planted_copy, .{}));
 
     // Verify both `wazig.wasm` and sibling `lib/std/std.zig` were extracted into the installed unit dir.
     {

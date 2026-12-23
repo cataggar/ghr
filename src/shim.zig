@@ -7,7 +7,9 @@
 ///     it directly, forwarding args.
 ///   * `.targetWasm` — an absolute path to a `.wasm` module; the shim resolves
 ///     the WebAssembly runtime + its arguments from the same manifest and runs
-///     `<runtime> <runtimeArgs...> <target.wasm> <user args...>`.
+///     `<runtime> <runtimeArgs...> <target.wasm> <user args...>`. Under
+///     Wasmtime it runs a precompiled copy of the module when it can; see
+///     `precompile.zig`.
 ///
 /// For backward compatibility the shim also still reads a legacy `<stem>.shim`
 /// text file (a single-line native target path) when no `.ghr` manifest is
@@ -21,6 +23,7 @@
 /// first-class command on Windows, Linux, and macOS.
 const std = @import("std");
 const builtin = @import("builtin");
+const precompile = @import("precompile.zig");
 
 const Io = std.Io;
 
@@ -72,6 +75,9 @@ const Manifest = struct {
     runtime: []const u8 = "wasmtime",
     /// Arguments passed to the runtime before the wasm path.
     runtimeArgs: []const []const u8 = &.{},
+    /// Whether to run a precompiled copy of the `.wasm`. ghr sets it only for a
+    /// unit in which it created the directory for copies.
+    precompile: bool = false,
 };
 
 fn parseManifest(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8) !Manifest {
@@ -119,43 +125,6 @@ fn isRuntimeAllowed(name: []const u8) bool {
         if (std.mem.eql(u8, r, name)) return true;
     }
     return false;
-}
-
-fn fileExists(io: Io, abs_path: []const u8) bool {
-    Io.Dir.cwd().access(io, abs_path, .{}) catch return false;
-    return true;
-}
-
-/// Resolve `name` to an absolute executable path by scanning `PATH`. Returns a
-/// freshly-allocated path owned by `allocator`, or null if not found.
-///
-/// `std.process.spawnPath` is unimplemented on this Zig version, so the shim
-/// does the PATH lookup itself and spawns the resolved absolute path.
-fn resolveOnPath(
-    allocator: std.mem.Allocator,
-    io: Io,
-    environ: *const std.process.Environ.Map,
-    name: []const u8,
-) ?[]const u8 {
-    const path_val = environ.get("PATH") orelse return null;
-    const list_sep: u8 = if (builtin.target.os.tag == .windows) ';' else ':';
-    const path_sep: u8 = if (builtin.target.os.tag == .windows) '\\' else '/';
-    // On Windows, an executable may carry one of these extensions.
-    const exts: []const []const u8 = if (builtin.target.os.tag == .windows)
-        &.{ ".exe", ".cmd", ".bat", ".com", "" }
-    else
-        &.{""};
-
-    var it = std.mem.tokenizeScalar(u8, path_val, list_sep);
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        for (exts) |ext| {
-            const cand = allocator.print("{s}{c}{s}{s}", .{ dir, path_sep, name, ext }) catch return null;
-            if (fileExists(io, cand)) return cand;
-            allocator.free(cand);
-        }
-    }
-    return null;
 }
 
 /// Append this process's arguments (excluding argv[0]) onto `argv`.
@@ -246,27 +215,46 @@ fn runWasm(
     }
 
     // Resolve the runtime via PATH from the parent environment.
-    const runtime_path = resolveOnPath(allocator, io, init.environ_map, manifest.runtime) orelse {
+    const runtime_path = precompile.resolveOnPath(allocator, io, init.environ_map, manifest.runtime, null) orelse {
         exitWithError(stderr, "shim: cannot find runtime '{s}' on PATH\n", .{manifest.runtime});
     };
 
-    // Build argv: <runtime> <runtimeArgs...> <targetWasm> <user args...>
-    var argv = std.ArrayListUnmanaged([]const u8).empty;
-    argv.append(allocator, runtime_path) catch {
+    const tool_dir = std.fs.path.dirname(manifest.targetWasm) orelse ".";
+    const runtime_args = allocator.alloc([]const u8, manifest.runtimeArgs.len) catch {
         exitWithError(stderr, "shim: out of memory\n", .{});
     };
-    const tool_dir = std.fs.path.dirname(manifest.targetWasm) orelse ".";
-    for (manifest.runtimeArgs) |a| {
-        const expanded = expandToolDir(allocator, a, tool_dir) catch {
-            exitWithError(stderr, "shim: out of memory\n", .{});
-        };
-        argv.append(allocator, expanded) catch {
+    for (manifest.runtimeArgs, runtime_args) |arg, *expanded| {
+        expanded.* = expandToolDir(allocator, arg, tool_dir) catch {
             exitWithError(stderr, "shim: out of memory\n", .{});
         };
     }
-    argv.append(allocator, manifest.targetWasm) catch {
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    const launch: ?precompile.Launch = if (manifest.precompile and
+        std.mem.eql(u8, manifest.runtime, "wasmtime") and
+        precompile.enabled(init.environ_map))
+        precompile.prepareLaunch(arena.allocator(), io, runtime_path, runtime_args, manifest.targetWasm)
+    else
+        null;
+    // `launch.lock` stays open until this process exits with the runtime.
+
+    // Build argv: <runtime> <runtimeArgs...> <targetWasm> <user args...>
+    var argv = std.ArrayListUnmanaged([]const u8).empty;
+    argv.append(allocator, if (launch) |precompiled| precompiled.executable else runtime_path) catch {
         exitWithError(stderr, "shim: out of memory\n", .{});
     };
+    if (launch) |precompiled| {
+        argv.appendSlice(allocator, precompiled.args) catch {
+            exitWithError(stderr, "shim: out of memory\n", .{});
+        };
+    } else {
+        argv.appendSlice(allocator, runtime_args) catch {
+            exitWithError(stderr, "shim: out of memory\n", .{});
+        };
+        argv.append(allocator, manifest.targetWasm) catch {
+            exitWithError(stderr, "shim: out of memory\n", .{});
+        };
+    }
     appendUserArgs(allocator, stderr, &argv, init);
 
     spawnDirectAndExit(io, stderr, argv.items);
