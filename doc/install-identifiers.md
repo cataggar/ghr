@@ -56,8 +56,22 @@ directory (`unit_path`) when writing the command's `.ghr` manifest (and by the
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare `ghr install owner/repo` prefers
 `.tar.zst`/`.tzst > .tar.xz`/`.txz > .tar.gz`/`.tgz > .zip > .wasm.zst > .wasm.xz > .wasm.gz > .wasm`.
-When a release publishes several modules and one is named after the repository,
-the bare form installs only that one. Otherwise it installs all of them.
+The bare form prefers the tool named after the repository, whether that is a wasm
+module or a native build:
+
+1. The wasm module with that name.
+2. In a release without wasm modules, the asset that best suits the host, if it has
+   that name.
+3. The build with that name for the host. ghr must understand its whole name, as
+   for a [tool name](#id-rules), even when no other asset matches. If there are such
+   builds but none suits the host, the install fails and lists them. The exception
+   is a release without wasm modules whose best asset begins with the repository's
+   name as a whole word, such as `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the
+   same tool, so it is used.
+
+If nothing has that name, or it is uncertain which build to use, the bare form
+installs all of the wasm modules, or without any, the asset that best suits the
+host.
 
 Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted
@@ -612,6 +626,11 @@ example/tools/formatter
 
 The suffix is the canonical module stem. Expansion happens before duplicate-ID
 and command collision checks. A repeated or unsafe stem is an error.
+
+A tool can be a wasm module in one release and a native build in the next. If it
+is named after the repository, its ID then changes from `example/tools/tools` to
+`example/tools`. Both publish the command `tools`, so the new install is refused
+until you run `ghr uninstall example/tools/tools`.
 
 An archive installed as `example/tools` may coexist with those module IDs.
 Replacing the archive preserves sibling wasm IDs. Replacing one wasm ID

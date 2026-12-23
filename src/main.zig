@@ -733,12 +733,22 @@ fn printInstallUsage(w: *Writer) !void {
         \\    ghr install <source> ["?<query>"] [<minisign-pubkey>] [...] [options]
         \\
         \\Each <source> is one of:
-        \\    owner/repo[@tag]              Auto-pick the best asset for this platform
+        \\    owner/repo[@tag]              Install the default tool for this platform
         \\    owner/repo/tool[@tag]         Install one tool's build for this platform
         \\    owner/repo/file[@tag]         Install a specific asset by name
         \\    https://github.com/.../download/<tag>/<file>
         \\                                  A GitHub release download URL
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
+        \\
+        \\The default is the tool named after the repository, whether it is a wasm
+        \\tool or a native build. If no tool has that name, or it is uncertain which
+        \\build to use, the default is every wasm tool, or without any, the best
+        \\asset for this platform.
+        \\
+        \\If only other platforms have builds of the tool named after the repository,
+        \\the install fails and lists them. A release without wasm tools can still
+        \\install its best asset for this platform when that begins with the
+        \\repository's name as a whole word.
         \\
         \\An install id is the stable name used by list and uninstall. GitHub
         \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a
@@ -793,7 +803,6 @@ fn printInstallUsage(w: *Writer) !void {
         \\EXAMPLES:
         \\    ghr install burntsushi/ripgrep@15.1.0
         \\    ghr install wazig-dev/wazig
-        \\    ghr install wazig-dev/wazig/wazigl
         \\    ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
         \\    ghr install azuread/microsoft-authentication-cli --bin azureauth
         \\    ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0

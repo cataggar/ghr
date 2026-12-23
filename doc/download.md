@@ -37,9 +37,16 @@ asset name wins, then a unique case-insensitive substring, then the tool
 with that name, using its build for the current OS/arch. For example,
 `ghr download wazig-dev/wazig/wazigl@v1.0.0-beta.1` fetches the `wazigl`
 archive for your platform. Anything else that matches several assets
-prints the candidates. A 56-char `RW`/`RU`-prefixed base64 token immediately
-after a spec is treated as that spec's minisign public key (overriding
-the global `--minisign <pubkey>` default for that single spec).
+prints the candidates.
+
+Like `ghr install`, `ghr download owner/repo` prefers the tool named after the
+repository. If only other platforms have builds of that tool, it usually fails and
+lists them. [Install identifiers](install-identifiers.md#stable-ids-and-replacement)
+has the exact rules.
+
+A 56-char `RW`/`RU`-prefixed base64 token immediately after a spec is
+treated as that spec's minisign public key (overriding the global
+`--minisign <pubkey>` default for that single spec).
 Recognised archive formats: `.zip`, `.tar.gz`, `.tgz`, `.tar.xz`,
 `.txz`, `.tar.zst`, `.tzst`, `.wasm.gz`, `.wasm.xz`, and `.wasm.zst`. Format is detected from the filename.
 When `--extract` is used the archive is deleted after extraction unless

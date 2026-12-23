@@ -29,7 +29,6 @@ const isTransientStatus = http.isTransientStatus;
 const Asset = release_mod.Asset;
 const Spec = release_mod.RepoSpec;
 const getRelease = release_mod.getRelease;
-const findBestAsset = release_mod.findBestAsset;
 const isInstallableAsset = release_mod.isInstallableAssetName;
 const verifyDownloadedAssetSha256 = release_mod.verifyDownloadedAssetSha256;
 const verifyDownloadedAssetSigstore = release_mod.verifyDownloadedAssetSigstore;
@@ -2962,9 +2961,8 @@ fn recordHoldsTool(rec: install_state.InventoryRecord, spec: Spec, selector: []c
 }
 
 /// Build the list of assets one GitHub request installs: the selected file or
-/// tool, else the default wasm modules that ship a companion `.ghr` manifest,
-/// else one platform auto-pick. Returns true when a tool name selected the
-/// asset from among several that matched.
+/// tool, else the release's default (see `release_mod.selectDefaultAssets`).
+/// Returns true when the name of a tool or the repository selected the asset.
 fn selectPrimaryAssets(
     ctx: *const InstallContext,
     spec: Spec,
@@ -2997,20 +2995,24 @@ fn selectPrimaryAssets(
         return selected == .tool;
     }
 
-    const wasm_mods = try release_mod.defaultWasmModules(allocator, release.assets, spec.repo);
-    defer allocator.free(wasm_mods);
-    for (wasm_mods) |a| try out.append(allocator, a);
-    if (out.items.len > 0) return false;
-
-    const a = findBestAsset(ctx.io, release.assets) catch {
-        try err_w.print("error: no matching asset for this platform\n", .{});
-        try err_w.print("available assets:\n", .{});
-        for (release.assets) |av| try err_w.print("  {s}\n", .{av.name});
-        try err_w.flush();
-        return error.InstallStepFailed;
-    };
-    try out.append(allocator, a);
-    return false;
+    const selected = try release_mod.selectDefaultAssets(allocator, ctx.io, release.assets, spec.repo);
+    defer selected.deinit(allocator);
+    switch (selected) {
+        .modules => |modules| try out.appendSlice(allocator, modules),
+        .pick, .build => |a| try out.append(allocator, a),
+        .no_platform_build => |builds| {
+            try release_mod.reportUnselectedAsset(err_w, .{ .no_platform_build = builds }, spec.repo, spec.owner, spec.repo, tag_name, release.assets);
+            return error.InstallStepFailed;
+        },
+        .none => {
+            try err_w.print("error: no matching asset for this platform\n", .{});
+            try err_w.print("available assets:\n", .{});
+            for (release.assets) |av| try err_w.print("  {s}\n", .{av.name});
+            try err_w.flush();
+            return error.InstallStepFailed;
+        },
+    }
+    return selected == .build;
 }
 
 /// Non-sensitive provenance for one resolved GitHub asset. A signed or
@@ -7414,6 +7416,65 @@ test "a tool selected by name gets its own id unless its repository id already h
         defer t_alloc.free(id);
         try std.testing.expectEqualStrings(want, id);
     }
+}
+
+test "a bare source and the repository's tool name install one native build under one id" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos, .windows => {},
+        else => return error.SkipZigTest,
+    }
+    switch (builtin.target.cpu.arch) {
+        .x86_64, .aarch64 => {},
+        else => return error.SkipZigTest,
+    }
+    var store = try TestStore.init();
+    defer store.deinit();
+    const ctx = store.ctx();
+    const spec: Spec = .{ .owner = "example", .repo = "Tool", .tag = null };
+    var assets = [_]release_mod.Asset{
+        .{ .name = "tool-aarch64-linux-1.0.0.tar.zst", .browser_download_url = "u" },
+        .{ .name = "tool-aarch64-macos-1.0.0.tar.zst", .browser_download_url = "u" },
+        .{ .name = "tool-aarch64-windows-1.0.0.zip", .browser_download_url = "u" },
+        .{ .name = "tool-x86_64-linux-1.0.0.tar.zst", .browser_download_url = "u" },
+        .{ .name = "tool-x86_64-macos-1.0.0.tar.zst", .browser_download_url = "u" },
+        .{ .name = "tool-x86_64-windows-1.0.0.zip", .browser_download_url = "u" },
+        .{ .name = "tooli.tar.zst", .browser_download_url = "u" },
+        .{ .name = "tooli.tar.zst.ghr", .browser_download_url = "u" },
+    };
+    const release: release_mod.Release = .{ .tag_name = "v1", .assets = &assets };
+
+    var first: ?[]const u8 = null;
+    for ([_][]const u8{ "example/Tool", "example/Tool/tool" }) |token| {
+        var parsed = try parseInstallRequests(t_alloc, &.{token}, &.{}, auth.default_github_host, &store.err.writer);
+        defer parsed.deinit();
+        const request = parsed.items[0];
+        const file = if (request.source == .github_file) request.source.github_file.file else null;
+        var selected: std.ArrayListUnmanaged(release_mod.Asset) = .empty;
+        defer selected.deinit(t_alloc);
+        try std.testing.expect(try selectPrimaryAssets(&ctx, spec, release, request.source, file, "v1", &selected));
+        try std.testing.expectEqual(@as(usize, 1), selected.items.len);
+        const name = selected.items[0].name;
+        try std.testing.expectEqualStrings("tool", release_mod.assetToolName(name));
+        if (first) |previous| try std.testing.expectEqualStrings(previous, name) else first = name;
+
+        const id = try archiveUnitId(&ctx, request, spec, name);
+        defer t_alloc.free(id);
+        try std.testing.expectEqualStrings("example/tool", id);
+    }
+
+    // Without a build for the host, the install fails and lists the builds.
+    assets[0].name = "tool-x86_64-freebsd-1.0.0.tar.zst";
+    const unsuitable: release_mod.Release = .{ .tag_name = "v1", .assets = &.{ assets[0], assets[6], assets[7] } };
+    var selected: std.ArrayListUnmanaged(release_mod.Asset) = .empty;
+    defer selected.deinit(t_alloc);
+    try std.testing.expectError(
+        error.InstallStepFailed,
+        selectPrimaryAssets(&ctx, spec, unsuitable, .{ .github_repo = spec }, null, "v1", &selected),
+    );
+    const message = store.err.written();
+    try std.testing.expect(std.mem.indexOf(u8, message, "has no 'Tool' build for this platform") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "  tool-x86_64-freebsd-1.0.0.tar.zst\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "tooli") == null);
 }
 
 test "install cache key preserves plus in query minisign material" {
