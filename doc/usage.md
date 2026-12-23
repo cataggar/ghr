@@ -52,8 +52,7 @@ platform:
 ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 ```
 
-Without a tool's name, ghr installs the default one, normally the tool named after
-the repository.
+Without a tool's name, ghr prefers the tool named after the repository.
 
 Install several tools in one invocation (shared HTTP client and authentication):
 
@@ -149,6 +148,6 @@ itself.
 Set `GHR_PRECOMPILE=0` to turn this off for installs and runs. A tool installed
 by a version of ghr without this feature gets it when you install the tool again.
 
-A release can ship WebAssembly tools and native builds. `ghr install owner/repo`
-installs the tool named after the repository: its WebAssembly module if there is
-one, otherwise its native build. Add a tool's name to install another one.
+A release can ship both WebAssembly tools and native builds. `ghr install
+owner/repo` prefers the one named after the repository, whichever kind it is. Add
+a tool's name to install another one.

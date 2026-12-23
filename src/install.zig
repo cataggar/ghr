@@ -29,7 +29,6 @@ const isTransientStatus = http.isTransientStatus;
 const Asset = release_mod.Asset;
 const Spec = release_mod.RepoSpec;
 const getRelease = release_mod.getRelease;
-const findBestAsset = release_mod.findBestAsset;
 const isInstallableAsset = release_mod.isInstallableAssetName;
 const verifyDownloadedAssetSha256 = release_mod.verifyDownloadedAssetSha256;
 const verifyDownloadedAssetSigstore = release_mod.verifyDownloadedAssetSigstore;
@@ -2962,9 +2961,8 @@ fn recordHoldsTool(rec: install_state.InventoryRecord, spec: Spec, selector: []c
 }
 
 /// Build the list of assets one GitHub request installs: the selected file or
-/// tool, else the release's default tools (see `release_mod.selectDefaultTools`),
-/// else one platform auto-pick. Returns true when the name of a tool or the
-/// repository selected a native build.
+/// tool, else the release's default (see `release_mod.selectDefaultAssets`).
+/// Returns true when the name of a tool or the repository selected the asset.
 fn selectPrimaryAssets(
     ctx: *const InstallContext,
     spec: Spec,
@@ -2997,32 +2995,24 @@ fn selectPrimaryAssets(
         return selected == .tool;
     }
 
-    const tools = try release_mod.selectDefaultTools(allocator, ctx.io, release.assets, spec.repo);
-    defer tools.deinit(allocator);
-    switch (tools) {
-        .modules => |modules| if (modules.len > 0) {
-            try out.appendSlice(allocator, modules);
-            return false;
-        },
-        .build => |a| {
-            try out.append(allocator, a);
-            return true;
-        },
+    const selected = try release_mod.selectDefaultAssets(allocator, ctx.io, release.assets, spec.repo);
+    defer selected.deinit(allocator);
+    switch (selected) {
+        .modules => |modules| try out.appendSlice(allocator, modules),
+        .pick, .build => |a| try out.append(allocator, a),
         .no_platform_build => |builds| {
             try release_mod.reportUnselectedAsset(err_w, .{ .no_platform_build = builds }, spec.repo, spec.owner, spec.repo, tag_name, release.assets);
             return error.InstallStepFailed;
         },
+        .none => {
+            try err_w.print("error: no matching asset for this platform\n", .{});
+            try err_w.print("available assets:\n", .{});
+            for (release.assets) |av| try err_w.print("  {s}\n", .{av.name});
+            try err_w.flush();
+            return error.InstallStepFailed;
+        },
     }
-
-    const a = findBestAsset(ctx.io, release.assets) catch {
-        try err_w.print("error: no matching asset for this platform\n", .{});
-        try err_w.print("available assets:\n", .{});
-        for (release.assets) |av| try err_w.print("  {s}\n", .{av.name});
-        try err_w.flush();
-        return error.InstallStepFailed;
-    };
-    try out.append(allocator, a);
-    return false;
+    return selected == .build;
 }
 
 /// Non-sensitive provenance for one resolved GitHub asset. A signed or

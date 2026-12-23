@@ -56,17 +56,21 @@ directory (`unit_path`) when writing the command's `.ghr` manifest (and by the
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare `ghr install owner/repo` prefers
 `.tar.zst`/`.tzst > .tar.xz`/`.txz > .tar.gz`/`.tgz > .zip > .wasm.zst > .wasm.xz > .wasm.gz > .wasm`.
-When a release publishes such modules, the bare form selects, in this order:
+The bare form prefers the tool named after the repository, whether that is a wasm
+module or a native build:
 
-1. The module named after the repository.
-2. The native build named after the repository, for the host. It is selected as
-   strictly as [by tool name](#id-rules). If such builds exist but none
-   suits the host, the install fails and lists them.
-3. All of the modules. This includes a release where it is uncertain which native
-   build to use.
+1. The wasm module with that name.
+2. In a release without wasm modules, the asset that best suits the host, if it has
+   that name.
+3. The build with that name for the host, selected as strictly as
+   [by tool name](#id-rules). If there are such builds but none suits the host, the
+   install fails and lists them. The exception is a release without wasm modules
+   whose best asset begins with the repository's name, such as
+   `eza.exe_x86_64-pc-windows-gnu.zip`. That may be the same tool, so it is used.
 
-A release without such modules has one asset selected for the host, whatever
-its name.
+If nothing has that name, or it is uncertain which build to use, the bare form
+installs all of the wasm modules, or without any, the asset that best suits the
+host.
 
 Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted

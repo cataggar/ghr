@@ -39,10 +39,9 @@ with that name, using its build for the current OS/arch. For example,
 archive for your platform. Anything else that matches several assets
 prints the candidates.
 
-A release that has wasm tools may also have native builds named after the
-repository. If no wasm tool has that name, `ghr download owner/repo` picks the
-native build for the current OS/arch, and fails with a list of the builds when
-there is none.
+Like `ghr install`, `ghr download owner/repo` prefers the tool named after the
+repository. If that tool has builds but none for the current OS/arch, it fails
+and lists them.
 
 A 56-char `RW`/`RU`-prefixed base64 token immediately after a spec is
 treated as that spec's minisign public key (overriding the global

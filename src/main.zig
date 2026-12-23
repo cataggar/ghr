@@ -740,10 +740,10 @@ fn printInstallUsage(w: *Writer) !void {
         \\                                  A GitHub release download URL
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
         \\
-        \\When a release has wasm tools, a bare owner/repo installs the wasm tool
-        \\named after the repository, else the native build with that name, else
-        \\every wasm tool. If there are native builds with that name but none for
-        \\this platform, the install fails and lists them.
+        \\A bare owner/repo prefers the tool named after the repository, whether it
+        \\is a wasm tool or a native build. If that tool has builds but none for this
+        \\platform, the install fails and lists them. If no tool has that name, it
+        \\installs every wasm tool, or without any, the best asset for this platform.
         \\
         \\An install id is the stable name used by list and uninstall. GitHub
         \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a

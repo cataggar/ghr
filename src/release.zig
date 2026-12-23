@@ -1125,10 +1125,10 @@ pub fn wasmModulesWithManifest(
     return list.toOwnedSlice(allocator);
 }
 
-/// The wasm modules a bare `owner/repo` source selects, unless native builds are
-/// named after the repository (see `selectDefaultTools`): the module named after
-/// it when there is one, otherwise every module that ships a manifest. The
-/// returned slice is allocator-owned.
+/// The wasm modules a bare `owner/repo` source starts from (see
+/// `selectDefaultAssets`): the one named after the repository when there is one,
+/// otherwise every module that ships a manifest. The returned slice is
+/// allocator-owned.
 fn defaultWasmModules(
     allocator: std.mem.Allocator,
     assets: []const Asset,
@@ -1646,62 +1646,105 @@ pub fn findBestAsset(io: Io, assets: []const Asset) !Asset {
     return findBestAssetForKeywords(assets, hostPlatform(io, assets));
 }
 
-/// The tools a bare `owner/repo` source selects from a release that ships wasm
-/// tools. Slices are allocator-owned; free them with `deinit`.
-pub const DefaultTools = union(enum) {
-    /// See `defaultWasmModules`. Empty when the release ships no wasm tool, which
-    /// leaves the choice to `findBestAsset`.
+/// What a bare `owner/repo` source selects. Slices are allocator-owned; free them
+/// with `deinit`.
+pub const DefaultAssets = union(enum) {
+    /// See `defaultWasmModules`. Never empty.
     modules: []const Asset,
-    /// The platform's build of the native tool named after the repository.
+    /// The platform pick of a release without wasm modules (see `findBestAsset`).
+    pick: Asset,
+    /// The platform's build of the tool named after the repository, preferred over
+    /// modules or a platform pick with other names.
     build: Asset,
     /// The builds of that tool, none of which suits the platform.
     no_platform_build: []const Asset,
+    none,
 
-    pub fn deinit(self: DefaultTools, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: DefaultAssets, allocator: std.mem.Allocator) void {
         switch (self) {
-            .build => {},
+            .pick, .build, .none => {},
             .modules, .no_platform_build => |list| allocator.free(list),
         }
     }
+
+    fn isNamedAfter(self: DefaultAssets, repo: []const u8) bool {
+        return switch (self) {
+            .modules => |modules| for (modules) |module| {
+                if (assetIsNamedAfter(module.name, repo)) break true;
+            } else false,
+            .pick, .build => |a| assetIsNamedAfter(a.name, repo),
+            .no_platform_build, .none => false,
+        };
+    }
 };
 
-/// Resolve a bare `owner/repo` source for this host. The tool named after the
-/// repository comes before tools with other names, and its wasm module before
-/// its native builds. When it is uncertain which build that is, the wasm modules
-/// are selected as if there were none.
-pub fn selectDefaultTools(
+/// Resolve a bare `owner/repo` source for this host. It prefers the tool named
+/// after the repository, whatever kind of build that is. Other assets are selected
+/// only when none has that name, or when it is uncertain which one to use.
+pub fn selectDefaultAssets(
     allocator: std.mem.Allocator,
     io: Io,
     assets: []const Asset,
     repo: []const u8,
-) !DefaultTools {
-    const modules = try defaultWasmModules(allocator, assets, repo);
-    if (modules.len == 0) return .{ .modules = modules };
-    return preferRepoBuild(allocator, assets, repo, modules, namedToolPlatform(io));
+) !DefaultAssets {
+    const usual = try usualDefault(allocator, assets, repo, hostPlatform(io, assets));
+    if (usual.isNamedAfter(repo)) return usual;
+    return preferRepoBuild(allocator, assets, repo, usual, namedToolPlatform(io));
 }
 
-/// Replace `modules` with the native tool named after the repository, if there
-/// is one and no module has that name. Takes ownership of `modules`.
+/// The default when no other asset is named after the repository: the wasm
+/// modules, else the platform pick.
+fn usualDefault(
+    allocator: std.mem.Allocator,
+    assets: []const Asset,
+    repo: []const u8,
+    plat: PlatformKeywords,
+) !DefaultAssets {
+    const modules = try defaultWasmModules(allocator, assets, repo);
+    if (modules.len > 0) return .{ .modules = modules };
+    allocator.free(modules);
+    const pick = findBestAssetForKeywords(assets, plat) catch |err| switch (err) {
+        error.NoMatchingAsset => return .none,
+    };
+    return .{ .pick = pick };
+}
+
+/// Replace `usual`, which has another name, with the build named after the
+/// repository. Takes ownership of `usual`.
 fn preferRepoBuild(
     allocator: std.mem.Allocator,
     assets: []const Asset,
     repo: []const u8,
-    modules: []const Asset,
+    usual: DefaultAssets,
     plat: PlatformKeywords,
-) !DefaultTools {
-    var keep_modules = false;
-    defer if (!keep_modules) allocator.free(modules);
+) !DefaultAssets {
+    var keep_usual = false;
+    defer if (!keep_usual) usual.deinit(allocator);
     // Not `selectAssetByName`: it takes the only asset that matches the name even
     // when that is another platform's build.
     const matches = try assetsContaining(allocator, assets, repo);
     const named = try selectToolForKeywords(allocator, assets, matches, repo, plat);
     switch (named) {
-        .tool => |a| if (!isWasmReleaseAsset(assets, a.name)) return .{ .build = a },
-        .no_platform_build => |builds| return .{ .no_platform_build = builds },
-        .asset, .none, .ambiguous => named.deinit(allocator),
+        .tool => |a| return .{ .build = a },
+        .no_platform_build => |builds| {
+            // `eza.exe_x86_64-pc-windows-gnu.zip` is also eza, in another spelling.
+            const same_tool = usual == .pick and beginsWithWord(usual.pick.name, repo);
+            if (!same_tool) return .{ .no_platform_build = builds };
+        },
+        .asset, .none, .ambiguous => {},
     }
-    keep_modules = true;
-    return .{ .modules = modules };
+    named.deinit(allocator);
+    keep_usual = true;
+    return usual;
+}
+
+/// True when the asset contains the tool named after the repository. A version may
+/// follow the name directly, as in `tinygo0.45.0.linux-amd64.tar.gz`.
+fn assetIsNamedAfter(asset_name: []const u8, repo: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(assetStem(asset_name), repo)) return true;
+    const tool = assetToolName(asset_name);
+    if (!std.ascii.startsWithIgnoreCase(tool, repo)) return false;
+    return tool.len == repo.len or startsWithVersion(tool[repo.len..]);
 }
 
 /// Resolve the asset `ghr download owner/repo` fetches: what a bare install
@@ -1712,10 +1755,11 @@ pub fn selectDefaultDownload(
     assets: []const Asset,
     repo: []const u8,
 ) !NamedAsset {
-    const tools = try selectDefaultTools(allocator, io, assets, repo);
-    switch (tools) {
+    switch (try selectDefaultAssets(allocator, io, assets, repo)) {
+        .pick => |a| return .{ .asset = a },
         .build => |a| return .{ .tool = a },
         .no_platform_build => |builds| return .{ .no_platform_build = builds },
+        .none => return error.NoMatchingAsset,
         .modules => |modules| {
             defer allocator.free(modules);
             return .{ .asset = if (modules.len == 1) modules[0] else try findBestAsset(io, assets) };
@@ -3471,7 +3515,7 @@ fn selectToolForKeywords(
         const tool = assetToolName(a.name);
         if (!std.ascii.eqlIgnoreCase(tool, name)) continue;
         const build = describeBuild(a.name) orelse {
-            uncertain = uncertain or (mentionsSystem(a.name[tool.len..], plat.os) and !describesBuilds(matches, a.name));
+            uncertain = uncertain or (mentionsSystem(a.name[tool.len..], plat.os) and !describesBuilds(a.name));
             continue;
         };
         try builds.append(allocator, a);
@@ -3504,17 +3548,12 @@ fn selectToolForKeywords(
     return .{ .ambiguous = matches };
 }
 
-/// True when the asset `name` tells about builds instead of being one: a checksum
-/// list, an SBOM, or a file named after a build in `assets`, such as
-/// `foo-linux-x64.zip.sha256.txt`.
-fn describesBuilds(assets: []const Asset, name: []const u8) bool {
+/// True when the asset tells about builds instead of being one, as a checksum
+/// list or an SBOM does.
+fn describesBuilds(name: []const u8) bool {
     if (isChecksumFile(name)) return true;
     for ([_][]const u8{ ".txt", ".json", ".jsonl", ".xml", ".sbom", ".spdx", ".yml", ".yaml", ".md" }) |suffix| {
         if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
-    }
-    for (assets) |a| {
-        if (name.len <= a.name.len or name[a.name.len] != '.') continue;
-        if (std.mem.startsWith(u8, name, a.name) and describeBuild(a.name) != null) return true;
     }
     return false;
 }
@@ -5655,11 +5694,13 @@ const t_windows_arm64: PlatformKeywords = .{ .os = &.{ "windows", "win" }, .arch
 /// A host without OS keywords, as `hostOsKeywords` gives for FreeBSD.
 const t_freebsd_x64: PlatformKeywords = .{ .os = &.{}, .arch = t_linux_x64.arch };
 
-/// `selectDefaultTools` for `plat`. An arena suits the result.
-fn tDefaultTools(arena: std.mem.Allocator, assets: []const Asset, repo: []const u8, plat: PlatformKeywords) !DefaultTools {
-    const modules = try defaultWasmModules(arena, assets, repo);
-    if (modules.len == 0) return .{ .modules = modules };
-    return preferRepoBuild(arena, assets, repo, modules, plat);
+/// `selectDefaultAssets` for `plat`.
+fn tDefaultAssets(a: std.mem.Allocator, assets: []const Asset, repo: []const u8, plat: PlatformKeywords) !DefaultAssets {
+    var pick_plat = plat;
+    if (!needsLibcDisambiguation(assets, plat.os, plat.arch)) pick_plat.libc = null;
+    const usual = try usualDefault(a, assets, repo, pick_plat);
+    if (usual.isNamedAfter(repo)) return usual;
+    return preferRepoBuild(a, assets, repo, usual, plat);
 }
 
 fn tExpectNames(want: []const []const u8, got: []const Asset) !void {
@@ -5954,9 +5995,7 @@ test "bare sources default to the wasm module named after the repository" {
 }
 
 test "wazig v1.0.0-beta.2 installs its native build by default, and each tool by name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const cases = [_]struct { plat: PlatformKeywords, wazig: []const u8, wazigb: ?[]const u8 = null }{
         .{ .plat = t_linux_x64, .wazig = "wazig-x86_64-linux-1.0.0-beta.2.tar.zst", .wazigb = "wazigb-x86_64-linux-1.0.0-beta.2.tar.zst" },
         .{ .plat = t_linux_arm64, .wazig = "wazig-aarch64-linux-1.0.0-beta.2.tar.zst", .wazigb = "wazigb-aarch64-linux-1.0.0-beta.2.tar.zst" },
@@ -5967,86 +6006,97 @@ test "wazig v1.0.0-beta.2 installs its native build by default, and each tool by
     };
     for (cases) |case| {
         for ([_][]const u8{ "wazig", "Wazig" }) |repo| {
-            const bare = try tDefaultTools(a, &wazig_beta2_assets, repo, case.plat);
+            const bare = try tDefaultAssets(a, &wazig_beta2_assets, repo, case.plat);
+            defer bare.deinit(a);
             try std.testing.expectEqualStrings(case.wazig, bare.build.name);
         }
         try std.testing.expectEqualStrings(case.wazig, (try tSelectTool(&wazig_beta2_assets, "wazig", case.plat)).?);
         const wazigb = try tSelectTool(&wazig_beta2_assets, "wazigb", case.plat);
         if (case.wazigb) |want| try std.testing.expectEqualStrings(want, wazigb.?) else try std.testing.expectEqual(null, wazigb);
         const wazigi = try selectAssetByNameForKeywords(a, &wazig_beta2_assets, "wazigi", case.plat);
+        defer wazigi.deinit(a);
         try std.testing.expectEqualStrings("wazigi.tar.zst", wazigi.asset.name);
     }
 
     // Without a build for the host, the other tools do not stand in for it.
-    const freebsd = try tDefaultTools(a, &wazig_beta2_assets, "wazig", t_freebsd_x64);
+    const freebsd = try tDefaultAssets(a, &wazig_beta2_assets, "wazig", t_freebsd_x64);
+    defer freebsd.deinit(a);
     try std.testing.expectEqual(@as(usize, 6), freebsd.no_platform_build.len);
     for (freebsd.no_platform_build) |build| try std.testing.expectEqualStrings("wazig", assetToolName(build.name));
 }
 
-test "bare sources prefer the repository's native build only over wasm tools with other names" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+test "bare sources prefer the tool named after the repository" {
+    const a = std.testing.allocator;
     const platforms = [_]PlatformKeywords{
         t_linux_x64, t_linux_arm64, t_macos_x64, t_macos_arm64, t_windows_x64, t_windows_arm64, t_freebsd_x64,
     };
     for (platforms) |plat| {
-        const beta1 = try tDefaultTools(a, &wazig_assets, "wazig", plat);
+        const beta1 = try tDefaultAssets(a, &wazig_assets, "wazig", plat);
+        defer beta1.deinit(a);
         try tExpectNames(&.{"wazig.tar.zst"}, beta1.modules);
     }
 
-    const Expected = union(enum) { modules: []const []const u8, build: []const u8, no_platform_build: []const []const u8 };
-    const cases = [_]struct { assets: []const []const u8, plat: PlatformKeywords = t_macos_arm64, expected: Expected }{
-        // Only wasm tools, or only native builds.
-        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr" }, .expected = .{ .modules = &.{"bar.wasm"} } },
+    const t_linux_musl: PlatformKeywords = .{ .os = t_linux_x64.os, .arch = t_linux_x64.arch, .libc = .musl };
+    const Expected = union(enum) { modules: []const []const u8, pick: []const u8, build: []const u8, no_platform_build: []const []const u8, none };
+    const cases = [_]struct { repo: []const u8 = "foo", assets: []const []const u8, plat: PlatformKeywords = t_macos_arm64, expected: Expected }{
+        // Nothing is named after the repository.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "baz.wasm", "baz.wasm.ghr" }, .expected = .{ .modules = &.{ "bar.wasm", "baz.wasm" } } },
-        .{ .assets = &.{ "foo-arm64-macos.zip", "foo-x64-linux.zip" }, .expected = .{ .modules = &.{} } },
-        .{ .assets = &.{ "foo-x64-linux.zip", "bar.wasm" }, .expected = .{ .modules = &.{} } },
-        // Native builds, but of other tools.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foobar-arm64-macos.zip" }, .expected = .{ .modules = &.{"bar.wasm"} } },
-        // A module whose name also has a version.
+        .{ .assets = &.{ "bar-arm64-macos.zip", "foobar-x64-linux.zip" }, .expected = .{ .pick = "bar-arm64-macos.zip" } },
+        .{ .assets = &.{"bar-x64-linux.zip"}, .expected = .none },
+        // The usual default has the name, however well a stricter choice would fit.
+        .{ .assets = &.{ "foo.wasm", "foo.wasm.ghr", "foo-arm64-macos.zip" }, .expected = .{ .modules = &.{"foo.wasm"} } },
         .{ .assets = &.{ "foo-1.0.wasm", "foo-1.0.wasm.ghr", "foo-1.0-arm64-macos.zip" }, .expected = .{ .modules = &.{"foo-1.0.wasm"} } },
-        // The only asset with the repository's name, for this platform or another.
+        .{ .assets = &.{ "foo-arm64-macos.zip", "foo-x64-linux.zip", "bar.wasm" }, .expected = .{ .pick = "foo-arm64-macos.zip" } },
+        .{ .repo = "fnm", .plat = t_linux_arm64, .assets = &.{ "fnm-linux.zip", "fnm-macos.zip" }, .expected = .{ .pick = "fnm-linux.zip" } },
+        .{ .repo = "tinygo", .assets = &.{ "tinygo0.45.0.darwin-arm64.tar.gz", "tinygo_0.45.0_arm64.deb" }, .expected = .{ .pick = "tinygo0.45.0.darwin-arm64.tar.gz" } },
+        // Another tool would be the usual default: wasm tools, or a platform pick.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-arm64-macos.zip" }, .expected = .{ .build = "foo-arm64-macos.zip" } },
-        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip" }, .expected = .{ .no_platform_build = &.{"foo-x64-linux.zip"} } },
-        // Several other wasm tools.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "baz.wasm", "baz.wasm.ghr", "foo-arm64-macos.zip" }, .expected = .{ .build = "foo-arm64-macos.zip" } },
-        // Uncertain: a variant, two versions, and a name without a platform.
+        .{ .repo = "tinymist", .assets = &.{
+            "tinymist-aarch64-apple-darwin.tar.gz", "tinymist-x86_64-apple-darwin.tar.gz", "typlite-aarch64-apple-darwin.tar.gz",
+        }, .expected = .{ .build = "tinymist-aarch64-apple-darwin.tar.gz" } },
+        // Such a tool does not stand in for one without a build for this platform,
+        // but a pick whose name begins with the repository's may be that tool.
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip" }, .expected = .{ .no_platform_build = &.{"foo-x64-linux.zip"} } },
+        .{ .repo = "eza", .assets = &.{ "eza_x86_64-unknown-linux-gnu.zip", "man-0.23.5.tar.gz" }, .expected = .{ .no_platform_build = &.{"eza_x86_64-unknown-linux-gnu.zip"} } },
+        .{ .repo = "eza", .plat = t_windows_x64, .assets = &.{
+            "eza.exe_x86_64-pc-windows-gnu.zip", "eza_x86_64-unknown-linux-gnu.zip", "man-0.23.5.tar.gz",
+        }, .expected = .{ .pick = "eza.exe_x86_64-pc-windows-gnu.zip" } },
+        .{ .assets = &.{ "foo-lite.wasm", "foo-lite.wasm.ghr", "foo-x64-linux.zip" }, .expected = .{ .no_platform_build = &.{"foo-x64-linux.zip"} } },
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x86_64-linux-gnu.zip" }, .plat = t_linux_musl, .expected = .{ .no_platform_build = &.{"foo-x86_64-linux-gnu.zip"} } },
+        // Uncertain: a variant, two versions, a name without a platform, and a
+        // package ghr cannot install.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-arm64-macos-debug.zip", "foo-x64-linux.zip" }, .expected = .{ .modules = &.{"bar.wasm"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-1.0-arm64-macos.zip", "foo-2.0-arm64-macos.zip" }, .expected = .{ .modules = &.{"bar.wasm"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo" }, .expected = .{ .modules = &.{"bar.wasm"} } },
-        // Files that mention this system but only describe builds, and one that is
-        // a build ghr cannot install.
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip", "foo-macos.dmg" }, .expected = .{ .modules = &.{"bar.wasm"} } },
+        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-linux", "foo-linux.arm64.rpm" }, .plat = t_linux_arm64, .expected = .{ .modules = &.{"bar.wasm"} } },
+        // Files that mention this system but only describe builds.
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.sha256" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.sha256.txt" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
-        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos.zip.minisig2" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
         .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-macos.zip", "foo-x64-macos-sbom.xml" }, .expected = .{ .no_platform_build = &.{"foo-x64-macos.zip"} } },
-        .{ .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x64-linux.zip", "foo-macos.dmg" }, .expected = .{ .modules = &.{"bar.wasm"} } },
-        // A glibc build on a musl host.
-        .{
-            .assets = &.{ "bar.wasm", "bar.wasm.ghr", "foo-x86_64-linux-gnu.zip" },
-            .plat = .{ .os = t_linux_x64.os, .arch = t_linux_x64.arch, .libc = .musl },
-            .expected = .{ .no_platform_build = &.{"foo-x86_64-linux-gnu.zip"} },
-        },
     };
     for (cases) |case| {
         const assets = try a.alloc(Asset, case.assets.len);
+        defer a.free(assets);
         for (case.assets, assets) |name, *asset| asset.* = .{ .name = name, .browser_download_url = "u" };
-        const tools = try tDefaultTools(a, assets, "foo", case.plat);
-        errdefer std.debug.print("{s} and {d} more gave {t}\n", .{ case.assets[0], case.assets.len - 1, tools });
+        const selected = try tDefaultAssets(a, assets, case.repo, case.plat);
+        defer selected.deinit(a);
+        errdefer std.debug.print("{s} from {s} and {d} more gave {t}\n", .{ case.repo, case.assets[0], case.assets.len - 1, selected });
+        try std.testing.expectEqual(std.meta.activeTag(case.expected), @as(std.meta.Tag(Expected), switch (selected) {
+            .modules => .modules,
+            .pick => .pick,
+            .build => .build,
+            .no_platform_build => .no_platform_build,
+            .none => .none,
+        }));
         switch (case.expected) {
-            .modules => |want| {
-                try std.testing.expect(tools == .modules);
-                try tExpectNames(want, tools.modules);
-            },
-            .build => |want| {
-                try std.testing.expect(tools == .build);
-                try std.testing.expectEqualStrings(want, tools.build.name);
-            },
-            .no_platform_build => |want| {
-                try std.testing.expect(tools == .no_platform_build);
-                try tExpectNames(want, tools.no_platform_build);
-            },
+            .modules => |want| try tExpectNames(want, selected.modules),
+            .no_platform_build => |want| try tExpectNames(want, selected.no_platform_build),
+            .pick => |want| try std.testing.expectEqualStrings(want, selected.pick.name),
+            .build => |want| try std.testing.expectEqualStrings(want, selected.build.name),
+            .none => {},
         }
     }
 }

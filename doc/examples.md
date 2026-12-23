@@ -25,8 +25,8 @@ Install several tools in one invocation (shared HTTP client and authentication):
 ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
 ```
 
-Some releases ship several tools. The repository alone installs the default one,
-normally the tool named after the repository:
+Some releases ship several tools. The repository alone installs the one named after
+it:
 
 ```sh
 ghr install wazig-dev/wazig
