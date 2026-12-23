@@ -1084,6 +1084,8 @@ pub const VerifyError = error{
     SignerCertMismatch,
     BundleSignerMismatch,
     InvalidTsaExtendedKeyUsage,
+    InvalidTsaKeyUsage,
+    TsaCertificateIsAuthority,
     InvalidSignerExtendedKeyUsage,
     InvalidDerElement,
     UnsupportedSignerKeyType,
@@ -1391,6 +1393,9 @@ pub fn parseTstInfo(bytes: []const u8) TstError!TstInfo {
 ///      SignerInfo using the enclosing SignedData certificate set and
 ///      its authenticated signingTime. Invalid RFC 3161 tokens never
 ///      fall back to the legacy path.
+///
+/// Either way, the TSA certificate may leave its timestamping-only extended
+/// key usage non-critical. See `rfc3161.CriticalKeyUsage`.
 pub fn verifyTimestamp(
     allocator: std.mem.Allocator,
     signer: SignerInfo,
@@ -1417,6 +1422,7 @@ pub fn verifyTimestamp(
         tsa_trust,
         now,
         .gen_time,
+        .optional,
     );
 }
 
@@ -2422,6 +2428,7 @@ test "malformed certificate chains are rejected without panicking" {
 /// the fixture stays valid after its certificates expire.
 const test_pkcs7_der = @embedFile("authenticode/testdata/git-lfs-windows-v3.7.1.pkcs7.der");
 const test_legacy_pkcs7_der = @embedFile("authenticode/testdata/google-protobuf.pkcs7.der");
+const test_noncritical_tsa_pkcs7_der = @embedFile("authenticode/testdata/vswhere-3.1.1.pkcs7.der");
 
 test "legacy PKCS9 countersignature verifies the Google Protobuf release signature" {
     const allocator = std.testing.allocator;
@@ -2760,4 +2767,38 @@ test "RFC 3161 countersignature verifies at genTime after the TSA certificate ex
 
     // 2025-10-16T23:57:02Z, the instant git-lfs 3.7.1 was countersigned.
     try std.testing.expectEqual(@as(i64, 1760659022), gen_time);
+}
+
+test "Authenticode accepts a TSA certificate whose extended key usage is not critical" {
+    const allocator = std.testing.allocator;
+    var trust = try buildTrustBundle(allocator);
+    defer trust.deinit(allocator);
+    const now: i64 = 1830297600;
+
+    const signed = try parseSignedData(test_noncritical_tsa_pkcs7_der);
+    try verifySignerSignature(allocator, signed);
+    const gen_time = try verifyTimestamp(allocator, signed.signer, signed.certificates_raw, trust, now);
+    try std.testing.expectEqual(@as(i64, 1668481309), gen_time); // 2022-11-15T03:01:49Z
+    const leaf = try verifyChain(
+        allocator,
+        (try findSignerCertDer(signed)).?,
+        signed.certificates_raw,
+        trust,
+        gen_time,
+    );
+    try std.testing.expectEqualStrings("Microsoft Corporation", try extractSubjectCn(leaf));
+
+    // The pinned verifier used for GitHub attestations rejects the same token,
+    // even when the TSA certificate is the pinned one.
+    const token_bytes = (try findUnsignedAttr(signed.signer, &oid.ms_timestamp_token)).?;
+    const tsa_leaf = (try findSignerCertDer(try parseTimestampToken(token_bytes))).?;
+    try std.testing.expectError(error.InvalidTsaExtendedKeyUsage, rfc3161.verifyDetachedWithPinnedSigner(
+        allocator,
+        token_bytes,
+        signed.signer.signature,
+        trust,
+        tsa_leaf,
+        now,
+        .gen_time,
+    ));
 }

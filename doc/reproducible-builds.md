@@ -13,12 +13,12 @@ Windows `.zip` archives **cannot** be byte-reproduced at the archive level
 the signing key is, deliberately, not available to rebuilders. Instead,
 the reproducibility workflow verifies Windows builds at the `.exe` level
 (issue #78, Option E): it strips the Authenticode signature off the
-published `.exe` and compares its sha256 against a locally-rebuilt
-unsigned `.exe`. The stripping is performed by
-[`ghr validate strip-authenticode`](../src/validate.zig) — a small
-subcommand that reverses exactly what Trusted Signing appends
+published `.exe` and compares the rest against a locally-rebuilt
+unsigned `.exe`. Stripping reverses exactly what Trusted Signing appends
 (the certificate table at end of file, the `IMAGE_DIRECTORY_ENTRY_SECURITY`
-entry, and `OptionalHeader.CheckSum`).
+entry, and `OptionalHeader.CheckSum`). The `compare-windows-release` build
+step ([`tools/compare-windows-release.zig`](../tools/compare-windows-release.zig))
+does this.
 
 The [`Reproducibility` workflow](../.github/workflows/reproducibility.yml)
 runs automatically after each successful `Release` workflow and can also be
@@ -32,11 +32,13 @@ For every release target it:
    downloads the published `.tar.gz`, verifies it against GitHub's
    published asset digest, and fails on hash mismatch against the rebuild
    (with `tar tvf` and `cmp` diffs as a diagnostic artifact),
-5. **for Windows targets**: also builds a host-native `ghr.exe` as the
-   stripper, downloads the published `.zip`, extracts `bin/ghr.exe`,
-   strips its Authenticode signature, and fails if the stripped sha256
-   doesn't match the locally-rebuilt unsigned `.exe`. Diagnostics
-   include `cmp -l` byte differences and side-by-side header dumps.
+5. **for Windows targets**: downloads the published `.zip`, verifies it
+   against GitHub's published asset digest, and runs
+   `zig build compare-windows-release` from the workflow's own revision, so
+   that it also works for tags that predate it. That step takes `ghr.exe` out
+   of the `.zip`, strips its Authenticode signature, and fails if the result
+   isn't identical to the locally-rebuilt unsigned `.exe`. On a mismatch it
+   lists the first differing bytes, and both files are uploaded.
 
 Releases tagged at or before `v0.2.1` predate deterministic packaging and
 the Authenticode signing pipeline; they will not reproduce.
@@ -67,6 +69,18 @@ Current source builds require official Zig 0.17.1; its optimization enum is
 tags built with Zig 0.16.0, and do not rebuild those tags with Zig 0.17.
 The compiler selection does not alter archive metadata, packaging scripts,
 or the Windows stripped-signed comparison.
+
+## Comparing a Windows release locally
+
+Rebuild the release as described above, then run this from a current checkout:
+
+```
+$ zig build compare-windows-release -- ghr-0.10.5-windows-x64.zip rebuilt-ghr.exe stripped.exe
+```
+
+It needs only Zig. Keep the zip's published name, because the step uses it to
+find `ghr.exe` inside. `stripped.exe` is where it writes the published
+executable without its signature.
 
 ## Running the strip locally
 
