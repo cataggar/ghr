@@ -204,7 +204,8 @@ the global <code>--minisign &lt;pubkey&gt;</code> default for that single spec).
 Recognised archive formats: <code>.zip</code>, <code>.tar.gz</code>, <code>.tgz</code>, <code>.tar.xz</code>,
 <code>.txz</code>, <code>.tar.zst</code>, <code>.tzst</code>, <code>.wasm.gz</code>, <code>.wasm.xz</code>, and <code>.wasm.zst</code>. Format is detected from the filename.
 When <code>--extract</code> is used the archive is deleted after extraction unless
-<code>--keep-archive</code> (or <code>-o</code>) is set.</p>
+<code>--keep-archive</code> (or <code>-o</code>) is set. Extraction fails when an entry's path goes
+through a symlink that is already in <code>&lt;dir&gt;</code>.</p>
 <p>Multi-spec invocations share a single HTTP client + auth context, so
 adding more specs costs little beyond the per-asset bytes. <code>-o</code> and
 <code>--sha256</code> are inherently single-target and are rejected when more
