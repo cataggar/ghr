@@ -208,7 +208,9 @@ stages each module as its own unit (<code>&lt;request-id&gt;/&lt;stem&gt;</code>
 directory (<code>unit_path</code>) when writing the command's <code>.ghr</code> manifest (and by the
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare <code>ghr install owner/repo</code> prefers
-<code>.tar.zst</code>/<code>.tzst &gt; .tar.xz</code>/<code>.txz &gt; .tar.gz</code>/<code>.tgz &gt; .zip &gt; .wasm.zst &gt; .wasm.xz &gt; .wasm.gz &gt; .wasm</code>.</p>
+<code>.tar.zst</code>/<code>.tzst &gt; .tar.xz</code>/<code>.txz &gt; .tar.gz</code>/<code>.tgz &gt; .zip &gt; .wasm.zst &gt; .wasm.xz &gt; .wasm.gz &gt; .wasm</code>.
+When a release publishes several modules and one is named after the repository,
+the bare form installs only that one. Otherwise it installs all of them.</p>
 <p>Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted
 package. For example, <code>bin/llvm-readelf -&gt; llvm-readobj</code> publishes
@@ -446,6 +448,33 @@ are enforced before any filesystem work.</li>
 <code>lowercase(owner)/lowercase(repo)</code>. An explicit <code>id=</code> overrides that
 derivation. Generic URLs have no reliable repository identity and therefore
 require an explicit <code>id=</code>.</p>
+<p>A source of the form <code>owner/repo/&lt;tool&gt;</code> that selects a native asset by its tool
+name derives <code>owner/repo/&lt;tool&gt;</code>, so tools from one repository are separate
+units. The tool name is the asset name without its archive suffix, cut before the
+first platform or version token: <code>wazigl-aarch64-macos-1.0.0.tar.zst</code> is
+<code>wazigl</code>. The ID stays <code>owner/repo</code> when:</p>
+<ul>
+<li>the selector is a full asset name, a different part of one, or a URL;</li>
+<li>the tool is named after the repository, which is what the bare form installs;
+or</li>
+<li><code>owner/repo</code> already holds that tool, for example from an older ghr, and
+<code>owner/repo/&lt;tool&gt;</code> does not. The install then replaces it, and <code>ghr list</code>
+shows the <code>?id=</code> that reproduces it.</li>
+</ul>
+<p>Otherwise, the install is refused if <code>owner/repo/&lt;tool&gt;</code> was given to something
+else with <code>?id=</code>, or if the tool's name cannot be part of an ID, as with
+<code>clang+llvm</code>. Use <code>?id=</code> to choose another ID.</p>
+<p>Selectors resolve in this order: exact asset name, unique case-insensitive
+substring, then tool name. For a tool name, ghr selects the tool's wasm module if
+it has a manifest, else its build for the host. It selects a build only when it
+understands every word after the tool's name as a version, operating system,
+architecture, or libc, and the operating system is stated or implied by the libc
+or file type. Another word may name a variant that only you can choose, such as
+<code>cuda</code> or <code>debug</code>. Without an architecture, a build counts as x86_64, or on macOS
+as suitable for every Mac. ghr never chooses between versions, and on a musl host
+it rejects glibc builds, <code>.deb</code> packages without a libc, and AppImages.</p>
+<p>A tool without a build for the host is an error that lists the builds it has. Any
+other doubt is reported as ambiguous, with the assets to choose from.</p>
 <p>The source does not own the ID namespace. Two IDs may refer to the same
 repository, tag, asset, or URL. Conversely, one ID may have only one live
 definition.</p>

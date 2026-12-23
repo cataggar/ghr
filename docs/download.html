@@ -191,10 +191,14 @@ OPTIONS:
         --debug                Verbose diagnostic output
         --help                 Show this help
 </code></pre>
-<p>Each <code>&lt;spec&gt;</code> is <code>owner/repo[@tag]</code> (auto-pick asset for the current
-OS/arch) or <code>owner/repo/file[@tag]</code> (exact match wins, otherwise a
-unique case-insensitive substring wins; multiple matches print the
-candidates). A 56-char <code>RW</code>/<code>RU</code>-prefixed base64 token immediately
+<p>Each <code>&lt;spec&gt;</code> is <code>owner/repo[@tag]</code> or <code>owner/repo/name[@tag]</code>. The first
+picks the asset <code>ghr install</code> would; if that is several wasm modules, it
+picks the asset for the current OS/arch instead. In the second, an exact
+asset name wins, then a unique case-insensitive substring, then the tool
+with that name, using its build for the current OS/arch. For example,
+<code>ghr download wazig-dev/wazig/wazigl@v1.0.0-beta.1</code> fetches the <code>wazigl</code>
+archive for your platform. Anything else that matches several assets
+prints the candidates. A 56-char <code>RW</code>/<code>RU</code>-prefixed base64 token immediately
 after a spec is treated as that spec's minisign public key (overriding
 the global <code>--minisign &lt;pubkey&gt;</code> default for that single spec).
 Recognised archive formats: <code>.zip</code>, <code>.tar.gz</code>, <code>.tgz</code>, <code>.tar.xz</code>,

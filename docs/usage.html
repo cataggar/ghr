@@ -177,10 +177,10 @@ ghr minisign sign &lt;file&gt; [&lt;file&gt; ...]             Sign release artif
 ghr version [--target]                          Print version or build target and exit
 ghr -h | --help                                 Print this help and exit
 </code></pre>
-<p>Each install <code>&lt;source&gt;</code> is <code>owner/repo[@tag]</code>,
+<p>Each install <code>&lt;source&gt;</code> is <code>owner/repo[@tag]</code>, <code>owner/repo/tool[@tag]</code>,
 <code>owner/repo/file[@tag]</code>, a GitHub release-download URL, or a direct URL. GitHub
-sources derive the stable lowercase ID <code>owner/repo</code>; direct URLs require
-<code>?id=&lt;id&gt;</code>. A quoted query token can set <code>id</code>, repeat
+sources derive the stable lowercase ID <code>owner/repo</code>, or <code>owner/repo/tool</code> for a
+tool selected by name; direct URLs require <code>?id=&lt;id&gt;</code>. A quoted query token can set <code>id</code>, repeat
 <code>alias=&lt;source&gt;:&lt;published&gt;</code>, and set <code>minisign</code>. A 56-character
 <code>RW</code>/<code>RU</code>-prefixed key immediately after a source remains supported.
 Reinstalling an existing ID replaces it transactionally.</p>
@@ -198,6 +198,12 @@ and <code>minisign generate</code>, <code>-h</code> is the short flag for <code>
 </code></pre>
 <p>Install a specific version:</p>
 <pre><code class="language-sh">ghr install bytecodealliance/wasmtime@v44.0.1
+</code></pre>
+<p>Install one tool from a release that ships several. ghr picks the build for your
+platform:</p>
+<pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl
+</code></pre>
+<pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 </code></pre>
 <p>Install several tools in one invocation (shared HTTP client and authentication):</p>
 <pre><code class="language-sh">ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
