@@ -249,7 +249,7 @@ The compiler selection does not alter archive metadata, packaging scripts,
 or the Windows stripped-signed comparison.</p>
 <h2><a href="#comparing-a-windows-release-locally" id="comparing-a-windows-release-locally"></a>Comparing a Windows release locally</h2>
 <p>Rebuild the release as described above, then run this from a current checkout:</p>
-<pre><code>$ zig build compare-windows-release -- ghr-0.10.5-windows-x64.zip rebuilt-ghr.exe stripped.exe
+<pre><code>$ zig build compare-windows-release -- ghr-0.11.0-windows-x64.zip rebuilt-ghr.exe stripped.exe
 </code></pre>
 <p>It needs only Zig. Keep the zip's published name, because the step uses it to
 find <code>ghr.exe</code> inside. <code>stripped.exe</code> is where it writes the published
