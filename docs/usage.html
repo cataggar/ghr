@@ -250,6 +250,20 @@ release tags and URLs do not guarantee immutable content.</p>
 <p>Install Minisign itself, verifying with its Minisign public key:</p>
 <pre><code class="language-sh">ghr install jedisct1/minisign@0.12 RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
 </code></pre>
+<h2><a href="#webassembly-tools" id="webassembly-tools"></a>WebAssembly tools</h2>
+<p>Some releases ship a tool as a WebAssembly module that runs in
+<a href="https://wasmtime.dev/">Wasmtime</a>:</p>
+<pre><code class="language-sh">ghr install bytecodealliance/wasmtime@v52.0.0 wazig-dev/wazig@v1.0.0-beta.1
+</code></pre>
+<p><code>ghr install</code> compiles the module to native code for your machine, so the tool
+starts quickly from its first run. For <code>wazig</code>, startup drops from about 150 ms
+to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk space, and
+<code>ghr uninstall</code> removes it.</p>
+<p>ghr makes a new copy on the next run after Wasmtime changes, or if Wasmtime was
+not on <code>PATH</code> during the install. When it cannot make one, it runs the module
+itself.</p>
+<p>Set <code>GHR_PRECOMPILE=0</code> to turn this off for installs and runs. A tool installed
+by a version of ghr without this feature gets it when you install the tool again.</p>
 <p class="doc-source"><a href="https://github.com/cataggar/ghr/blob/main/doc/usage.md">View Markdown source</a></p></main>
 </div>
 

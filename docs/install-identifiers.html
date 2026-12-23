@@ -711,6 +711,52 @@ touches neither the archive nor another module. Exact-ID uninstall semantics
 also apply to wasm units.</p>
 <p>For legacy nested wasm units, the synthesized ID is
 <code>lower(owner)/lower(repo)/stem</code>.</p>
+<h3><a href="#precompiled-copies" id="precompiled-copies"></a>Precompiled copies</h3>
+<p>For a module that runs in Wasmtime, <code>ghr install</code> runs <code>wasmtime compile</code> after
+every unit is live and stores the result in the unit as
+<code>_precompiled/&lt;key&gt;.cwasm</code>. The shim runs that copy with <code>--allow-precompiled</code>,
+and passes <code>--argv0 &lt;stem&gt;.wasm</code> so the tool sees the same program name.</p>
+<p>Wasmtime exits with an ordinary failure status when it cannot load a copy, and a
+retry could repeat work the tool already did. The key therefore covers what
+decides whether the copy loads: the Wasmtime executable (path, size, and
+modification time), the module (size and modification time), the compile options,
+and the CPU's instruction set. When no copy has the current key, the shim makes
+one and deletes the others. It runs the <code>.wasm</code> when it cannot, or while another
+process is making the copy. If <code>wasmtime compile</code> fails, the shim waits a day
+before trying again.</p>
+<p>A tool behaves the same either way, except that Wasmtime's own error messages name
+the <code>.cwasm</code> file.</p>
+<p>ghr does not precompile a module when:</p>
+<ul>
+<li><code>GHR_PRECOMPILE=0</code> is set, or the release manifest has <code>.precompile = false</code>;</li>
+<li>the module is one file among others in a regular archive, not a release's own
+WebAssembly asset with a <code>.ghr</code> manifest;</li>
+<li>a <code>WASMTIME_*</code> variable is set, such as <code>WASMTIME_BACKTRACE_DETAILS</code>, because it
+can change how Wasmtime compiles. <code>WASMTIME_HOME</code>, <code>WASMTIME_LOG</code>, and
+<code>WASMTIME_LOG_NO_CONTEXT</code> do not count;</li>
+<li><code>runtimeArgs</code> does not start with <code>run</code>, has options other than <code>-O</code>, <code>-W</code>,
+<code>-S</code>, <code>--dir</code>, <code>--env</code>, and their long forms, or sets <code>-W timeout</code>, because
+<code>wasmtime run</code> could then expect different code than <code>wasmtime compile</code>
+produces;</li>
+<li>on Linux, the unit is on a file system mounted with <code>noexec</code>; or</li>
+<li><code>wasmtime</code> is a launcher, such as a version manager's shim, that can switch
+versions without changing itself.</li>
+</ul>
+<p>A copy runs as native code, outside the module's sandbox, so it must come from
+ghr or its shim:</p>
+<ul>
+<li>ghr creates <code>_precompiled</code> after it extracts the archive, and deletes anything
+the archive put there. The shim does not create it, and runs the <code>.wasm</code> when
+it is missing, is a link, or others can write to it.</li>
+<li>Only the owner can write to the directory and its files, whatever the umask. As
+with every installed tool, this helps only if others cannot write to the
+directories above it.</li>
+<li>A module is precompiled only if each absolute <code>--dir</code> in its manifest is
+inside its unit and outside <code>_precompiled</code>.</li>
+</ul>
+<p>A tool whose manifest has <code>--dir=.</code> can write to the current directory. If you run
+it from a directory that contains ghr's tool storage, such as your home directory,
+it could change its own copy, along with everything else there.</p>
 <h2><a href="#wsl-manifests" id="wsl-manifests"></a>WSL manifests</h2>
 <p>Legacy WSL manifests are keyed by owner/repo and persist command targets as
 paths. v2 linking uses versioned, ID-keyed manifests derived from the same
