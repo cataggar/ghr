@@ -128,3 +128,24 @@ Install Minisign itself, verifying with its Minisign public key:
 ```sh
 ghr install jedisct1/minisign@0.12 RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
 ```
+
+## WebAssembly tools
+
+Some releases ship a tool as a WebAssembly module that runs in
+[Wasmtime](https://wasmtime.dev/):
+
+```sh
+ghr install bytecodealliance/wasmtime@v52.0.0 wazig-dev/wazig@v1.0.0-beta.1
+```
+
+`ghr install` compiles the module to native code for your machine, so the tool
+starts quickly from its first run. For `wazig`, startup drops from about 150 ms
+to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk space, and
+`ghr uninstall` removes it.
+
+ghr makes a new copy on the next run after Wasmtime changes, or if Wasmtime was
+not on `PATH` during the install. When it cannot make one, it runs the module
+itself.
+
+Set `GHR_PRECOMPILE=0` to turn this off for installs and runs. A tool installed
+by a version of ghr without this feature gets it when you install the tool again.

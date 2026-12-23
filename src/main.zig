@@ -1981,6 +1981,7 @@ fn printUsage(w: *Writer) !void {
         \\ENVIRONMENT:
         \\    GH_HOST                 Default GitHub hostname (for install, download, minisign generate)
         \\    SSL_CERT_FILE           Absolute path to a PEM CA bundle for HTTPS
+        \\    GHR_PRECOMPILE          Set to 0 to neither make nor use precompiled wasm tools
         \\
         \\OPTIONS:
         \\    -h, --help              Show this help

@@ -80,6 +80,11 @@ predates stable-ID cache fingerprints.
    arguments.
 7. Runs `ghr list` as a sanity check.
 
+The cache includes the native copies that ghr makes of
+[WebAssembly tools](../../doc/usage.md#webassembly-tools), which for `wazig` add
+59 MB before compression. A runner with a different CPU makes its own copy on the
+first run. Set `GHR_PRECOMPILE: '0'` in the job's `env` to turn this off.
+
 ## Examples
 
 ### Verify with minisign (action-level default)

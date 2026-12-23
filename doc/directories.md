@@ -10,6 +10,9 @@ Follows [uv tool](https://docs.astral.sh/uv/) conventions.
 
 Override with `GHR_BIN_DIR`, `GHR_TOOL_DIR`, `GHR_CACHE_DIR`.
 
+Tool storage also holds the native copies that ghr makes of
+[WebAssembly tools](usage.md#webassembly-tools).
+
 Use `ghr path bin`, `ghr path tools`, or `ghr path cache` to print the current
 location for each directory.
 

@@ -621,6 +621,57 @@ also apply to wasm units.
 For legacy nested wasm units, the synthesized ID is
 `lower(owner)/lower(repo)/stem`.
 
+### Precompiled copies
+
+For a module that runs in Wasmtime, `ghr install` runs `wasmtime compile` after
+every unit is live and stores the result in the unit as
+`_precompiled/<key>.cwasm`. The shim runs that copy with `--allow-precompiled`,
+and passes `--argv0 <stem>.wasm` so the tool sees the same program name.
+
+Wasmtime exits with an ordinary failure status when it cannot load a copy, and a
+retry could repeat work the tool already did. The key therefore covers what
+decides whether the copy loads: the Wasmtime executable (path, size, and
+modification time), the module (size and modification time), the compile options,
+and the CPU's instruction set. When no copy has the current key, the shim makes
+one and deletes the others. It runs the `.wasm` when it cannot, or while another
+process is making the copy. If `wasmtime compile` fails, the shim waits a day
+before trying again.
+
+A tool behaves the same either way, except that Wasmtime's own error messages name
+the `.cwasm` file.
+
+ghr does not precompile a module when:
+
+- `GHR_PRECOMPILE=0` is set, or the release manifest has `.precompile = false`;
+- the module is one file among others in a regular archive, not a release's own
+  WebAssembly asset with a `.ghr` manifest;
+- a `WASMTIME_*` variable is set, such as `WASMTIME_BACKTRACE_DETAILS`, because it
+  can change how Wasmtime compiles. `WASMTIME_HOME`, `WASMTIME_LOG`, and
+  `WASMTIME_LOG_NO_CONTEXT` do not count;
+- `runtimeArgs` does not start with `run`, has options other than `-O`, `-W`,
+  `-S`, `--dir`, `--env`, and their long forms, or sets `-W timeout`, because
+  `wasmtime run` could then expect different code than `wasmtime compile`
+  produces;
+- on Linux, the unit is on a file system mounted with `noexec`; or
+- `wasmtime` is a launcher, such as a version manager's shim, that can switch
+  versions without changing itself.
+
+A copy runs as native code, outside the module's sandbox, so it must come from
+ghr or its shim:
+
+- ghr creates `_precompiled` after it extracts the archive, and deletes anything
+  the archive put there. The shim does not create it, and runs the `.wasm` when
+  it is missing, is a link, or others can write to it.
+- Only the owner can write to the directory and its files, whatever the umask. As
+  with every installed tool, this helps only if others cannot write to the
+  directories above it.
+- A module is precompiled only if each absolute `--dir` in its manifest is
+  inside its unit and outside `_precompiled`.
+
+A tool whose manifest has `--dir=.` can write to the current directory. If you run
+it from a directory that contains ghr's tool storage, such as your home directory,
+it could change its own copy, along with everything else there.
+
 ## WSL manifests
 
 Legacy WSL manifests are keyed by owner/repo and persist command targets as
