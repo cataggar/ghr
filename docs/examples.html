@@ -177,11 +177,12 @@ without a key):</p>
 <p>Install several tools in one invocation (shared HTTP client and authentication):</p>
 <pre><code class="language-sh">ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
 </code></pre>
-<p>Some releases ship several tools. The repository alone installs the default one:</p>
+<p>Some releases ship several tools. The repository alone installs the one named after
+it:</p>
 <pre><code class="language-sh">ghr install wazig-dev/wazig
 </code></pre>
 <p>Add a tool's name to install that tool's build for your platform:</p>
-<pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl
+<pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 </code></pre>
 <p>A version goes at the end, and each source takes its own:</p>
 <pre><code class="language-sh">ghr install wazig-dev/wazig@v1.0.0-beta.1 wazig-dev/wazig/wazigl@v1.0.0-beta.1

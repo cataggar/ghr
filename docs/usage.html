@@ -201,10 +201,9 @@ and <code>minisign generate</code>, <code>-h</code> is the short flag for <code>
 </code></pre>
 <p>Install one tool from a release that ships several. ghr picks the build for your
 platform:</p>
-<pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl
-</code></pre>
 <pre><code class="language-sh">ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 </code></pre>
+<p>Without a tool's name, ghr prefers the tool named after the repository.</p>
 <p>Install several tools in one invocation (shared HTTP client and authentication):</p>
 <pre><code class="language-sh">ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0
 </code></pre>
@@ -256,14 +255,16 @@ release tags and URLs do not guarantee immutable content.</p>
 <pre><code class="language-sh">ghr install bytecodealliance/wasmtime@v52.0.0 wazig-dev/wazig@v1.0.0-beta.1
 </code></pre>
 <p><code>ghr install</code> compiles the module to native code for your machine, so the tool
-starts quickly from its first run. For <code>wazig</code>, startup drops from about 150 ms
-to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk space, and
-<code>ghr uninstall</code> removes it.</p>
+starts quickly from its first run. For this <code>wazig</code>, startup drops from about
+150 ms to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk
+space, and <code>ghr uninstall</code> removes it.</p>
 <p>ghr makes a new copy on the next run after Wasmtime changes, or if Wasmtime was
 not on <code>PATH</code> during the install. When it cannot make one, it runs the module
 itself.</p>
 <p>Set <code>GHR_PRECOMPILE=0</code> to turn this off for installs and runs. A tool installed
 by a version of ghr without this feature gets it when you install the tool again.</p>
+<p>A release can ship both WebAssembly tools and native builds. <code>ghr install owner/repo</code> prefers the one named after the repository, whichever kind it is. Add
+a tool's name to install another one.</p>
 <p class="doc-source"><a href="https://github.com/cataggar/ghr/blob/main/doc/usage.md">View Markdown source</a></p></main>
 </div>
 

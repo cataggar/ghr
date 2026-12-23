@@ -209,8 +209,22 @@ directory (<code>unit_path</code>) when writing the command's <code>.ghr</code> 
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare <code>ghr install owner/repo</code> prefers
 <code>.tar.zst</code>/<code>.tzst &gt; .tar.xz</code>/<code>.txz &gt; .tar.gz</code>/<code>.tgz &gt; .zip &gt; .wasm.zst &gt; .wasm.xz &gt; .wasm.gz &gt; .wasm</code>.
-When a release publishes several modules and one is named after the repository,
-the bare form installs only that one. Otherwise it installs all of them.</p>
+The bare form prefers the tool named after the repository, whether that is a wasm
+module or a native build:</p>
+<ol>
+<li>The wasm module with that name.</li>
+<li>In a release without wasm modules, the asset that best suits the host, if it has
+that name.</li>
+<li>The build with that name for the host. ghr must understand its whole name, as
+for a <a href="#id-rules">tool name</a>, even when no other asset matches. If there are such
+builds but none suits the host, the install fails and lists them. The exception
+is a release without wasm modules whose best asset begins with the repository's
+name as a whole word, such as <code>eza.exe_x86_64-pc-windows-gnu.zip</code>. That may be the
+same tool, so it is used.</li>
+</ol>
+<p>If nothing has that name, or it is uncertain which build to use, the bare form
+installs all of the wasm modules, or without any, the asset that best suits the
+host.</p>
 <p>Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted
 package. For example, <code>bin/llvm-readelf -&gt; llvm-readobj</code> publishes
@@ -705,6 +719,10 @@ example/tools/formatter
 </code></pre>
 <p>The suffix is the canonical module stem. Expansion happens before duplicate-ID
 and command collision checks. A repeated or unsafe stem is an error.</p>
+<p>A tool can be a wasm module in one release and a native build in the next. If it
+is named after the repository, its ID then changes from <code>example/tools/tools</code> to
+<code>example/tools</code>. Both publish the command <code>tools</code>, so the new install is refused
+until you run <code>ghr uninstall example/tools/tools</code>.</p>
 <p>An archive installed as <code>example/tools</code> may coexist with those module IDs.
 Replacing the archive preserves sibling wasm IDs. Replacing one wasm ID
 touches neither the archive nor another module. Exact-ID uninstall semantics
