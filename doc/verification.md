@@ -16,6 +16,14 @@ nothing over GitHub's built-in asset digest (added 2025-06-03), which ghr
 verifies for free. Independent provenance is covered by the sigstore and
 minisign signatures above.
 
+The Windows release archives contain a `bin/ghr.exe` that is Authenticode-signed through Azure Artifact Signing (Trusted Signing). Verify a downloaded executable in PowerShell:
+
+```powershell
+Get-AuthenticodeSignature .\ghr.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+```
+
+A `Valid` status confirms both the signature and its timestamp.
+
 The first-party [`actions/setup`](../actions/setup/README.md) bootstrap does
 not ask an unverified `ghr` binary to verify itself. Its bundled Node
 implementation requires the GitHub asset digest plus either cryptographically
