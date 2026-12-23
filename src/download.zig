@@ -652,13 +652,29 @@ fn resolveTarget(
             var rel = try fetchRelease(ctx, opts, rs.owner, rs.repo, rs.tag);
             errdefer rel.deinit();
 
-            const asset = release_mod.findDefaultDownload(allocator, ctx.io, rel.parsed.value.assets, rs.repo) catch |err| switch (err) {
+            const selected = release_mod.selectDefaultDownload(allocator, ctx.io, rel.parsed.value.assets, rs.repo) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NoMatchingAsset => {
                     try err_w.print("error: no matching asset for this platform\n", .{});
                     try err_w.print("available assets:\n", .{});
                     for (rel.parsed.value.assets) |a| try err_w.print("  {s}\n", .{a.name});
                     try err_w.flush();
+                    return error.AssetMatchFailed;
+                },
+            };
+            defer selected.deinit(allocator);
+            const asset = switch (selected) {
+                .asset, .tool => |a| a,
+                .none, .no_platform_build, .ambiguous => {
+                    try release_mod.reportUnselectedAsset(
+                        err_w,
+                        selected,
+                        rs.repo,
+                        rs.owner,
+                        rs.repo,
+                        rel.parsed.value.tag_name,
+                        rel.parsed.value.assets,
+                    );
                     return error.AssetMatchFailed;
                 },
             };

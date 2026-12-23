@@ -49,12 +49,11 @@ Install one tool from a release that ships several. ghr picks the build for your
 platform:
 
 ```sh
-ghr install wazig-dev/wazig/wazigl
-```
-
-```sh
 ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 ```
+
+Without a tool's name, ghr installs the default one, normally the tool named after
+the repository.
 
 Install several tools in one invocation (shared HTTP client and authentication):
 
@@ -139,9 +138,9 @@ ghr install bytecodealliance/wasmtime@v52.0.0 wazig-dev/wazig@v1.0.0-beta.1
 ```
 
 `ghr install` compiles the module to native code for your machine, so the tool
-starts quickly from its first run. For `wazig`, startup drops from about 150 ms
-to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk space, and
-`ghr uninstall` removes it.
+starts quickly from its first run. For this `wazig`, startup drops from about
+150 ms to 25 ms on an Apple silicon Mac. The native copy takes 59 MB of disk
+space, and `ghr uninstall` removes it.
 
 ghr makes a new copy on the next run after Wasmtime changes, or if Wasmtime was
 not on `PATH` during the install. When it cannot make one, it runs the module
@@ -149,3 +148,7 @@ itself.
 
 Set `GHR_PRECOMPILE=0` to turn this off for installs and runs. A tool installed
 by a version of ghr without this feature gets it when you install the tool again.
+
+A release can ship WebAssembly tools and native builds. `ghr install owner/repo`
+installs the tool named after the repository: its WebAssembly module if there is
+one, otherwise its native build. Add a tool's name to install another one.

@@ -740,6 +740,11 @@ fn printInstallUsage(w: *Writer) !void {
         \\                                  A GitHub release download URL
         \\    https://<host>/<path>/<file>  A direct URL; requires an explicit id
         \\
+        \\When a release has wasm tools, a bare owner/repo installs the wasm tool
+        \\named after the repository, else the native build with that name, else
+        \\every wasm tool. If there are native builds with that name but none for
+        \\this platform, the install fails and lists them.
+        \\
         \\An install id is the stable name used by list and uninstall. GitHub
         \\sources derive `lowercase(owner)/lowercase(repo)`, plus `/<tool>` for a
         \\tool selected by name; a direct URL has no repository identity and must
@@ -793,7 +798,6 @@ fn printInstallUsage(w: *Writer) !void {
         \\EXAMPLES:
         \\    ghr install burntsushi/ripgrep@15.1.0
         \\    ghr install wazig-dev/wazig
-        \\    ghr install wazig-dev/wazig/wazigl
         \\    ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
         \\    ghr install azuread/microsoft-authentication-cli --bin azureauth
         \\    ghr install burntsushi/ripgrep@15.1.0 sharkdp/fd@v10.2.0

@@ -56,8 +56,17 @@ directory (`unit_path`) when writing the command's `.ghr` manifest (and by the
 shim at runtime if present). When a release publishes multiple variants for the
 same wasm stem, bare `ghr install owner/repo` prefers
 `.tar.zst`/`.tzst > .tar.xz`/`.txz > .tar.gz`/`.tgz > .zip > .wasm.zst > .wasm.xz > .wasm.gz > .wasm`.
-When a release publishes several modules and one is named after the repository,
-the bare form installs only that one. Otherwise it installs all of them.
+When a release publishes such modules, the bare form selects, in this order:
+
+1. The module named after the repository.
+2. The native build named after the repository, for the host. It is selected as
+   strictly as [by tool name](#id-rules). If such builds exist but none
+   suits the host, the install fails and lists them.
+3. All of the modules. This includes a release where it is uncertain which native
+   build to use.
+
+A release without such modules has one asset selected for the host, whatever
+its name.
 
 Relative symlink aliases at that level are exposed under their own command
 names when their chains resolve to executable files inside the extracted
@@ -612,6 +621,11 @@ example/tools/formatter
 
 The suffix is the canonical module stem. Expansion happens before duplicate-ID
 and command collision checks. A repeated or unsafe stem is an error.
+
+A tool can be a wasm module in one release and a native build in the next. If it
+is named after the repository, its ID then changes from `example/tools/tools` to
+`example/tools`. Both publish the command `tools`, so the new install is refused
+until you run `ghr uninstall example/tools/tools`.
 
 An archive installed as `example/tools` may coexist with those module IDs.
 Replacing the archive preserves sibling wasm IDs. Replacing one wasm ID
