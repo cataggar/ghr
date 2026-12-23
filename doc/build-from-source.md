@@ -87,9 +87,23 @@ workflow verifies them instead of requesting administrator permissions.
 If the `github-pages` environment restricts deployment branches, allow both
 `main` (the publisher workflow) and `website` (the Pages deployment).
 
-CI runs native unit/help checks on Linux, macOS, and Windows. The required
-`Build & Test` aggregate succeeds only when those jobs, cross-target builds,
-and production-site/cache-freshness checks all pass.
+CI runs native unit/help checks on Linux, macOS, and Windows, and compiles the
+macOS tests on Linux with `zig build compile-tests -Dtarget=aarch64-macos` and
+`-Dtarget=x86_64-macos`. The required `Build & Test` aggregate succeeds only
+when those jobs, cross-target builds, the Linux and Windows action checks, and
+production-site/cache-freshness checks all pass.
+
+GitHub often has no macOS runner available, so macOS jobs are treated
+differently:
+
+- The native macOS unit/help job is required, except that `Build & Test` also
+  accepts it being cancelled before it got a runner. GitHub usually cancels it
+  after 15 to 30 minutes, and the run then shows a warning.
+- Rerunning does not clear a macOS failure unless the tests run again. If the
+  job gets no runner in a rerun, the latest attempt in which it did get one
+  decides. [`scripts/ci_gate.py`](../scripts/ci_gate.py) has the exact rules.
+- The macOS setup, install, and download action checks run but are optional.
+  Their failures do not block a merge, so look at them before a release.
 
 ## Compiler and operating system requirements
 

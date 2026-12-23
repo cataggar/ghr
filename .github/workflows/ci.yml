@@ -11,6 +11,18 @@ permissions:
   attestations: read
 
 jobs:
+  ci-gate-unit:
+    name: CI gate unit tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Test the Build & Test gate
+        run: python3 scripts/test_ci_gate.py
+
   setup-action-unit:
     name: Setup action unit and bundle checks
     runs-on: ubuntu-24.04
@@ -43,11 +55,11 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-musl-x64
-          - os: macos-15
-            target: macos-arm64
           - os: windows-latest
             target: windows-x64
-    steps:
+    env:
+      EXPECTED_TARGET: ${{ matrix.target }}
+    steps: &setup-action-native-steps
       - name: Bootstrap exact static ghr release
         id: setup
         uses: $/actions/setup
@@ -60,7 +72,6 @@ jobs:
         env:
           GHR_PATH: ${{ steps.setup.outputs.ghr-path }}
           GHR_VERSION: ${{ steps.setup.outputs.ghr-version }}
-          EXPECTED_TARGET: ${{ matrix.target }}
           TARGET: ${{ steps.setup.outputs.target }}
         run: |
           set -euo pipefail
@@ -69,6 +80,16 @@ jobs:
           test "$TARGET" = "$EXPECTED_TARGET"
           test "$("$GHR_PATH" version)" = 0.9.1
           ghr version
+
+  setup-action-native-macos:
+    # Optional: `Build & Test` does not need this job, because GitHub often has
+    # no macOS runner available (issue #276).
+    name: Setup action native (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      EXPECTED_TARGET: macos-arm64
+    steps: *setup-action-native-steps
 
   action-hosted-linux:
     name: First-party actions on hosted Linux
@@ -163,42 +184,40 @@ jobs:
           test "$(ghr version)" = 0.9.1
 
   build-and-test:
+    # The only required status check on main. Every job in `needs` must succeed,
+    # except that the macOS tests may also be cancelled before they get a
+    # runner, if no earlier attempt says otherwise (see scripts/ci_gate.py).
+    # The other macOS jobs are optional, so they are not listed here.
     name: Build & Test
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     needs:
+      - ci-gate-unit
       - setup-action-unit
       - setup-action-native
       - action-hosted-linux
       - action-bare-container
       - native-build-and-test
+      - native-build-and-test-macos
       - cross-compile
       - site
       - action-install-smoke
       - action-download-smoke
     if: always()
+    permissions:
+      actions: read # to ask whether the macOS tests ever got a runner
+      contents: read
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
       - name: Require all CI jobs to succeed
         env:
-          SETUP_UNIT_RESULT: ${{ needs.setup-action-unit.result }}
-          SETUP_NATIVE_RESULT: ${{ needs.setup-action-native.result }}
-          HOSTED_LINUX_RESULT: ${{ needs.action-hosted-linux.result }}
-          BARE_CONTAINER_RESULT: ${{ needs.action-bare-container.result }}
-          NATIVE_RESULT: ${{ needs.native-build-and-test.result }}
-          CROSS_RESULT: ${{ needs.cross-compile.result }}
-          SITE_RESULT: ${{ needs.site.result }}
-          INSTALL_SMOKE_RESULT: ${{ needs.action-install-smoke.result }}
-          DOWNLOAD_SMOKE_RESULT: ${{ needs.action-download-smoke.result }}
-        run: |
-          set -euo pipefail
-          test "$SETUP_UNIT_RESULT" = success
-          test "$SETUP_NATIVE_RESULT" = success
-          test "$HOSTED_LINUX_RESULT" = success
-          test "$BARE_CONTAINER_RESULT" = success
-          test "$NATIVE_RESULT" = success
-          test "$CROSS_RESULT" = success
-          test "$SITE_RESULT" = success
-          test "$INSTALL_SMOKE_RESULT" = success
-          test "$DOWNLOAD_SMOKE_RESULT" = success
+          GITHUB_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          MACOS_JOB_NAME: &macos-tests-job-name Native build, unit tests & help (macos-15)
+        run: python3 scripts/ci_gate.py native-build-and-test-macos "$MACOS_JOB_NAME"
 
   native-build-and-test:
     name: Native build, unit tests & help (${{ matrix.os }})
@@ -207,9 +226,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15, windows-latest]
+        os: [ubuntu-22.04, windows-latest]
 
-    steps:
+    steps: &native-build-and-test-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Zig via ghr
@@ -238,6 +257,14 @@ jobs:
           "zig-out/bin/$GHR_EXE" --help
           "zig-out/bin/$GHR_EXE" install --help
           "zig-out/bin/$GHR_EXE" download --help
+
+  native-build-and-test-macos:
+    # Required, unless it is cancelled before it gets a runner. See
+    # scripts/ci_gate.py. macos-15 is the oldest version ghr supports.
+    name: *macos-tests-job-name
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps: *native-build-and-test-steps
 
   site:
     name: Website production and configuration cache freshness
@@ -288,19 +315,25 @@ jobs:
       - name: Build
         run: zig build -Doptimize=safe -Dtarget=${{ matrix.target }}
 
+      # The macOS tests may not get a runner, so at least require them to compile.
+      - name: Compile tests
+        if: endsWith(matrix.target, '-macos')
+        run: zig build compile-tests -Dtarget=${{ matrix.target }}
+
   action-install-smoke:
     # End-to-end smoke for the multi-spec install path on every OS the
-    # composite action targets. Builds ghr from source (so the test
-    # validates the PR's code rather than a released ghr-bin) and
-    # exercises a hand-rolled equivalent of `actions/install` — cache
-    # restore on the second run proves the round-trip works.
+    # composite action targets; macOS is the separate, optional job below.
+    # Builds ghr from source (so the test validates the PR's code rather
+    # than a released ghr-bin) and exercises a hand-rolled equivalent of
+    # `actions/install` — cache restore on the second run proves the
+    # round-trip works.
     name: action-install smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
+        os: [ubuntu-latest, windows-latest]
+    steps: &action-install-smoke-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Zig via ghr
@@ -451,17 +484,24 @@ jobs:
             '?id=smoke/rg-14-1-0&alias=rg:rg-14-1-0'
           rg-14-1-0 --version | grep -F 'ripgrep 14.1.0'
 
+  action-install-smoke-macos:
+    # Optional, like setup-action-native-macos.
+    name: action-install smoke (macos-latest)
+    runs-on: macos-latest
+    steps: *action-install-smoke-steps
+
   action-download-smoke:
-    # Parallel smoke for the multi-spec download path. Same matrix as
-    # the install smoke. Verifies multi-spec download lands every asset
-    # in the destination dir and survives a cache round-trip.
+    # Parallel smoke for the multi-spec download path. Same matrix and
+    # optional macOS job as the install smoke. Verifies multi-spec download
+    # lands every asset in the destination dir and survives a cache
+    # round-trip.
     name: action-download smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
+        os: [ubuntu-latest, windows-latest]
+    steps: &action-download-smoke-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Zig via ghr
@@ -552,3 +592,9 @@ jobs:
             exit 1
           fi
           echo "ok: '--sha256' with multi-spec was rejected as expected"
+
+  action-download-smoke-macos:
+    # Optional, like setup-action-native-macos.
+    name: action-download smoke (macos-latest)
+    runs-on: macos-latest
+    steps: *action-download-smoke-steps
