@@ -1,6 +1,6 @@
 .{
     .name = .ghr,
-    .version = "0.11.0",
+    .version = "0.11.1",
     .fingerprint = 0xa1f6f50846da9442,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
