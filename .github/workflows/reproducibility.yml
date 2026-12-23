@@ -258,10 +258,9 @@ jobs:
   # The published Windows .zip embeds an Authenticode-signed .exe, so the
   # .zip itself is intentionally not byte-reproducible. We compare the
   # signed .exe against a locally-rebuilt unsigned .exe by stripping the
-  # signature off the published one. The strip is performed by a
-  # host-native ghr binary we build in the same job (the cross-target
-  # rebuild — e.g. aarch64-windows — isn't necessarily runnable on the
-  # x64 runner).
+  # signature off the published one. `zig build compare-windows-release`
+  # does that (tools/compare-windows-release.zig). It runs from this
+  # workflow's own revision, because older tags do not have it.
   # ---------------------------------------------------------------------------
   reproduce-windows:
     name: Reproduce ${{ matrix.name }}
@@ -308,6 +307,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          # A second compiler is installed below. The cache is saved when the
+          # job ends, so it would store that one under this one's key.
+          cache: 'false'
           tools: |
             cataggar/zig@v${{ steps.zig.outputs.version }} RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
@@ -318,22 +320,9 @@ jobs:
           echo "SOURCE_DATE_EPOCH=$SDE" >> "$GITHUB_ENV"
           echo "Using SOURCE_DATE_EPOCH=$SDE"
 
-      - name: Build host stripper (x86_64-windows native)
-        shell: bash
-        run: |
-          # No -Dtarget: builds for the host. On windows-latest this is
-          # x86_64-windows; the resulting ghr.exe is runnable directly
-          # and supplies `validate strip-authenticode` for the strip
-          # step below. We don't care that this binary is itself
-          # reproducible — only that it executes correctly.
-          zig build -Doptimize=${{ steps.zig.outputs.optimize }} -Dstrip=true "-Dversion=${{ needs.resolve-tag.outputs.version }}"
-          mv zig-out/bin/ghr.exe stripper.exe
-          ./stripper.exe version
-
       - name: Build target unsigned ghr.exe
         shell: bash
         run: |
-          rm -rf zig-out
           zig build -Doptimize=${{ steps.zig.outputs.optimize }} -Dtarget=${{ matrix.target }} -Dstrip=true "-Dversion=${{ needs.resolve-tag.outputs.version }}"
           PKGNAME="ghr-${{ needs.resolve-tag.outputs.version }}-${{ matrix.name }}"
           echo "PKGNAME=$PKGNAME" >> "$GITHUB_ENV"
@@ -380,90 +369,38 @@ jobs:
           fi
           echo "GitHub digest verified: $PUB"
 
-      - name: Extract published .exe
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p published-extract
-          unzip -o "published/${PKGNAME}.zip" -d published-extract
-          ls -l "published-extract/${PKGNAME}/bin/ghr.exe"
+      - name: Check out the comparison tool
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: workflow-source
+          persist-credentials: false
 
-      - name: Strip Authenticode signature off published .exe
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./stripper.exe validate strip-authenticode \
-            "published-extract/${PKGNAME}/bin/ghr.exe" \
-            "stripped.exe"
-          ls -l stripped.exe
+      - name: Install Zig for the comparison tool
+        uses: cataggar/ghr/actions/install@v0.9.1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tools: |
+            cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
-      - name: Compare stripped published vs rebuilt
+      - name: Compare published vs rebuilt .exe
         id: compare
         shell: bash
+        working-directory: workflow-source
         run: |
           set -euo pipefail
-          if command -v sha256sum >/dev/null; then
-            HASHER="sha256sum"
-          else
-            HASHER="shasum -a 256"
-          fi
-          STRIPPED=$($HASHER stripped.exe | awk '{print $1}')
-          REBUILT=$($HASHER zig-out/bin/ghr.exe | awk '{print $1}')
-          echo "stripped=$STRIPPED" >> "$GITHUB_OUTPUT"
-          echo "rebuilt=$REBUILT"   >> "$GITHUB_OUTPUT"
-          {
-            echo "### ${{ matrix.name }}"
-            echo ""
-            echo "| | sha256 |"
-            echo "|---|---|"
-            echo "| stripped published | \`$STRIPPED\` |"
-            echo "| rebuilt            | \`$REBUILT\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$STRIPPED" == "$REBUILT" ]]; then
-            echo "result=match" >> "$GITHUB_OUTPUT"
-            echo "✅ REPRODUCIBLE: ${{ matrix.name }} (stripped == rebuilt)"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "✅ Reproducible (Option E: signed → strip == unsigned rebuild)." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "result=mismatch" >> "$GITHUB_OUTPUT"
-            echo "::error::Reproducibility mismatch for ${{ matrix.name }}: stripped=$STRIPPED rebuilt=$REBUILT"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "❌ Mismatch — see diagnostics step for details." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Diagnose mismatch
-        if: steps.compare.outputs.result == 'mismatch'
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p diag
-          if command -v sha256sum >/dev/null; then
-            sha256sum stripped.exe zig-out/bin/ghr.exe > diag/sha256.txt || true
-          else
-            shasum -a 256 stripped.exe zig-out/bin/ghr.exe > diag/sha256.txt || true
-          fi
-          echo "=== sha256 ==="
-          cat diag/sha256.txt
-          echo "=== sizes ==="
-          ls -l stripped.exe zig-out/bin/ghr.exe
-          echo "=== Binary diff (first 200 byte differences) ==="
-          cmp -l stripped.exe zig-out/bin/ghr.exe | head -200 || true
-          # The first ~512 bytes contain the DOS + NT headers; print
-          # them side-by-side to make any header-level drift obvious.
-          echo "=== Header dump: stripped ==="
-          od -An -t x1 -N 512 stripped.exe | head -32
-          echo "=== Header dump: rebuilt ==="
-          od -An -t x1 -N 512 zig-out/bin/ghr.exe | head -32
-          exit 1
+          printf '### %s\n\n' "${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+          zig build compare-windows-release -- \
+            "$GITHUB_WORKSPACE/published/${PKGNAME}.zip" \
+            "$GITHUB_WORKSPACE/zig-out/bin/ghr.exe" \
+            "$GITHUB_WORKSPACE/stripped.exe" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload diagnostic artifacts
-        if: always() && steps.compare.outputs.result == 'mismatch'
+        if: failure() && steps.compare.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: repro-diag-${{ matrix.name }}
           path: |
             published/
-            published-extract/
             stripped.exe
             zig-out/bin/ghr.exe
-            diag/
