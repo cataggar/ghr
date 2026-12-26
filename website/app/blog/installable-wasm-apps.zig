@@ -29,13 +29,13 @@ fn page() h.Node {
 
         h.p(.{}, "The release page has only three assets. The app itself is about 3 KB. A .wasm.ghr sidecar file names the WebAssembly runtime and its runtime args, and a .minisig sidecar lets anyone verify that I published it."),
 
-        h.pre(.{}, .{h.code(.{}, "ghr install cataggar/wabt/hello@hello-2.0.0")}),
+        h.pre(.{}, .{h.code(.{}, "ghr install wazig-dev/zabt/hello@hello-2.0.0")}),
 
         h.p(.{}, "That's the whole install experience: one command resolves the release, downloads a 3 KB component instead of a platform-specific binary for every OS/arch combination, verifies it, and wires up a runnable command backed by Wasmtime."),
 
         h.h2(.{}, "Why this matters"),
         h.p(.{}, "A single WebAssembly component can replace a matrix of native binaries — no more publishing separate linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64, and windows-arm64 archives for a CLI tool that doesn't need direct OS access. The .wasm.ghr sidecar tells ghr which WASI runtime to invoke and with what arguments, so `ghr install` can make a 3 KB component feel like any other installed command."),
 
-        h.blockquote(.{}, "See it in action: github.com/cataggar/wabt/releases/tag/hello-2.0.0"),
+        h.blockquote(.{}, "See it in action: github.com/wazig-dev/zabt/releases/tag/hello-2.0.0"),
     });
 }
