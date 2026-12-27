@@ -53,8 +53,8 @@ fn windowsIgnoreConsoleCtrl(ctrl_type: u32) callconv(.winapi) i32 {
 /// WebAssembly runtimes the shim is allowed to launch. A `.ghr` manifest may
 /// only name one of these; anything else is rejected. This hardcoded allow
 /// list is the security boundary — a manifest cannot coerce the shim into
-/// running an arbitrary program.
-const allowed_runtimes = [_][]const u8{ "wasmtime", "wamr" };
+/// running an arbitrary program. `wamr` is the old name of `zamr`.
+const allowed_runtimes = [_][]const u8{ "wasmtime", "zamr", "wamr" };
 
 /// Highest `.version` the shim understands. Only version 1 exists today.
 const max_manifest_version: u32 = 1;
@@ -209,7 +209,7 @@ fn runWasm(
     if (!isRuntimeAllowed(manifest.runtime)) {
         exitWithError(
             stderr,
-            "shim: runtime '{s}' is not allowed (allowed: wasmtime, wamr)\n",
+            "shim: runtime '{s}' is not allowed (allowed: wasmtime, zamr, wamr)\n",
             .{manifest.runtime},
         );
     }

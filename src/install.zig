@@ -1150,7 +1150,7 @@ const GhrManifest = struct {
     precompile: bool = true,
 };
 
-const allowed_runtimes = [_][]const u8{ "wasmtime", "wamr" };
+const allowed_runtimes = [_][]const u8{ "wasmtime", "zamr", "wamr" };
 
 /// Write a ZON string literal body (the bytes between the quotes), escaping
 /// per Zig string-literal rules so Windows paths (with `\`) round-trip.
@@ -1368,7 +1368,7 @@ fn validateGhrManifest(
     for (allowed_runtimes) |r| {
         if (std.mem.eql(u8, r, manifest.runtime)) return;
     }
-    try err_w.print("error: `.ghr` runtime '{s}' is not allowed (allowed: wasmtime, wamr)\n", .{manifest.runtime});
+    try err_w.print("error: `.ghr` runtime '{s}' is not allowed (allowed: wasmtime, zamr, wamr)\n", .{manifest.runtime});
     try err_w.flush();
     return error.InstallStepFailed;
 }
@@ -6777,6 +6777,7 @@ test "downloaded ghr manifests keep unknown fields and reject malformed or unsup
     const Case = struct { source: []const u8, diagnostic: ?[]const u8 = null };
     const cases = [_]Case{
         .{ .source = ".{ .version = 1 }" },
+        .{ .source = ".{ .version = 1, .runtime = \"zamr\" }" },
         .{ .source = ".{ .version = 1, .runtime = \"wamr\", .runtimeArgs = .{ \"quoted\\\"argument\" }, .future = .{ .nested = true } }" },
         .{ .source = ".{ .version =", .diagnostic = "invalid `.ghr` manifest" },
         .{ .source = ".{ .runtime = \"wasmtime\" }", .diagnostic = "invalid `.ghr` manifest" },
